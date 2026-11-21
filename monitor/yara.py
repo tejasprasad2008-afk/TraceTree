@@ -20,12 +20,33 @@ from typing import List, Dict, Any, Optional
 
 log = logging.getLogger(__name__)
 
-# Exclusions to speed up scans and avoid false positives
-SCAN_EXCLUDE_EXTENSIONS = {".md", ".txt", ".svg", ".png", ".jpg", ".log"}
+# Extensions skipped by YARA collection (non-payload logs, media, databases, compressed blobs).
+# Executable/binary formats (.exe, .dll, .dmg, .so, .dylib, .bin) are intentionally NOT
+# excluded here so quarantined binaries and zip-malware extractions are scanned by YARA.
+SCAN_EXCLUDE_EXTENSIONS = {
+    ".md", ".txt", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".log", ".ico", ".pdf",
+    ".skops", ".db", ".sqlite", ".sqlite3", ".pcm", ".DS_Store",
+    ".pack", ".gz", ".tar", ".zip", ".csv", ".map", ".tsbuildinfo"
+}
 # .log excluded because strace logs are diagnostic artifacts — YARA scanning them
 # causes false positives (e.g. ObfuscatedEval matching exec(compile() from pip's own
 # Python runtime appearing as captured argument strings in the trace).
-SCAN_EXCLUDE_DIRS = {"docs", "public", "assets", "README"}
+
+# Default directory exclusions for supply-chain package / quarantine inspection:
+# keep minimal so payloads hidden inside dist/, build/, node_modules/, or docs/ are never skipped.
+SCAN_EXCLUDE_DIRS = {
+    ".git", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"
+}
+
+# Extended exclusions scoped ONLY to TraceTree self-scans of its own repository root.
+SELF_SCAN_EXCLUDE_DIRS = SCAN_EXCLUDE_DIRS | {
+    "docs", "public", "assets", "README", ".venv", "venv",
+    "node_modules", "dist", "build", ".build", ".vscode", "logs", "mascot",
+    "cascade_analyzer.egg-info", ".gemini", ".claude", "graphify-out",
+    ".hypothesis", "playwright-results", "output", "tracetree-test",
+    ".tracetree", ".schemathesis", ".eggs", "traceenv", "repocheckai",
+    "macapp", ".next", "TraceTree.app", "cache", "paper"
+}
 
 # --------------------------------------------------------------------------- #
 #  Embedded YARA rules (no external yara binary required)
@@ -186,6 +207,7 @@ rule PowerShellDropper {
 def scan_with_yara(
     log_path: Optional[str] = None,
     package_dir: Optional[str] = None,
+    exclude_dirs: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """
     Scan strace logs and/or extracted package files against YARA rules.
@@ -193,6 +215,8 @@ def scan_with_yara(
     Args:
         log_path: Path to a strace log file.
         package_dir: Path to an extracted package directory.
+        exclude_dirs: Optional directory-name exclusions relative to package_dir.
+            Defaults to SCAN_EXCLUDE_DIRS (VCS/Python cache metadata only).
 
     Returns:
         List of match dicts with keys:
@@ -206,20 +230,20 @@ def scan_with_yara(
 
         rules = _compile_yara_rules(yara)
         if rules is None:
-            return _fallback_regex_scan(log_path, package_dir)
+            return _fallback_regex_scan(log_path, package_dir, exclude_dirs=exclude_dirs)
     except ImportError:
         log.info("yara-python not installed — using fallback regex scanner")
-        return _fallback_regex_scan(log_path, package_dir)
+        return _fallback_regex_scan(log_path, package_dir, exclude_dirs=exclude_dirs)
     except RuntimeError:
         # MCP YARA rule syntax errors are defects (see _compile_yara_rules) —
         # propagate loudly instead of silently degrading to the regex scanner.
         raise
     except Exception as e:
         log.warning("YARA compilation failed (%s) — falling back", e)
-        return _fallback_regex_scan(log_path, package_dir)
+        return _fallback_regex_scan(log_path, package_dir, exclude_dirs=exclude_dirs)
 
     # Scan files
-    files_to_scan = _collect_files(log_path, package_dir)
+    files_to_scan = _collect_files(log_path, package_dir, exclude_dirs=exclude_dirs)
     for fpath in files_to_scan:
         try:
             matches = rules.match(str(fpath))
@@ -322,66 +346,113 @@ _FALLBACK_PATTERNS = [
         "rule_name": "SuspiciousBase64Payload",
         "severity": "high",
         "description": "Detects long base64-encoded payloads commonly used for obfuscation",
+        "patterns": [_re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")],
         "regex": _re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}"),
+        "min_matches": 1,
     },
     {
         "rule_name": "ReverseShellPattern",
         "severity": "critical",
         "description": "Detects reverse shell one-liners and common C2 patterns",
+        "patterns": [
+            _re.compile(
+                r"(?:/bin/bash -i >& /dev/tcp/|nc -e /bin/|curl\s+\S+\|.*(?:bash|sh)|"
+                r"wget\s+\S+\s+-O.*\|.*(?:bash|sh)|python\d?\s+-c.*socket\.socket.*connect)",
+                _re.IGNORECASE,
+            )
+        ],
         "regex": _re.compile(
             r"(?:/bin/bash -i >& /dev/tcp/|nc -e /bin/|curl\s+\S+\|.*(?:bash|sh)|"
-            r"wget\s+\S+\s+-O.*\|.*(?:bash|sh))",
+            r"wget\s+\S+\s+-O.*\|.*(?:bash|sh)|python\d?\s+-c.*socket\.socket.*connect)",
             _re.IGNORECASE,
         ),
+        "min_matches": 1,
     },
     {
         "rule_name": "CryptominerSignature",
         "severity": "critical",
         "description": "Detects cryptocurrency mining configuration and pool connections",
+        "patterns": [
+            _re.compile(r"stratum\+tcp://", _re.IGNORECASE),
+            _re.compile(r"\bxmrig\b", _re.IGNORECASE),
+            _re.compile(r"\bcoinhive\b", _re.IGNORECASE),
+            _re.compile(r"\b0x[a-fA-F0-9]{40}\b"),
+        ],
         "regex": _re.compile(
             r"(?:stratum\+tcp://|xmrig|coinhive|0x[a-fA-F0-9]{40})",
             _re.IGNORECASE,
         ),
+        "min_matches": 2,
     },
     {
         "rule_name": "CredentialHarvester",
         "severity": "high",
         "description": "Detects credential harvesting attempts targeting cloud/config files",
+        "patterns": [
+            _re.compile(r"\.aws/credentials", _re.IGNORECASE),
+            _re.compile(r"\.npmrc", _re.IGNORECASE),
+            _re.compile(r"\.pypirc", _re.IGNORECASE),
+            _re.compile(r"\.ssh/id_rsa", _re.IGNORECASE),
+            _re.compile(r"\.env\b", _re.IGNORECASE),
+            _re.compile(r"\.git-credentials", _re.IGNORECASE),
+        ],
         "regex": _re.compile(
             r"(?:\.aws/credentials|\.npmrc|\.pypirc|\.ssh/id_rsa|\.env|\.git-credentials)",
             _re.IGNORECASE,
         ),
+        "min_matches": 2,
     },
     {
         "rule_name": "PyInstallerUnpacker",
         "severity": "medium",
         "description": "Detects PyInstaller extracted archives with suspicious embedded scripts",
+        "patterns": [
+            _re.compile(r"PYZ-00\.pyz", _re.IGNORECASE),
+            _re.compile(r"/tmp/_MEI", _re.IGNORECASE),
+            _re.compile(r"base_library\.zip", _re.IGNORECASE),
+        ],
         "regex": _re.compile(
             r"(?:PYZ-00\.pyz|/tmp/_MEI|base_library\.zip)",
             _re.IGNORECASE,
         ),
+        "min_matches": 2,
     },
     {
         "rule_name": "ObfuscatedEval",
         "severity": "high",
         "description": "Detects eval/exec of dynamically constructed code",
+        "patterns": [
+            _re.compile(
+                r"(?:eval\s*\(\s*(?:base64|decode|b64decode)\s*\(|"
+                r"exec\s*\(\s*(?:compile|__import__)\s*\(|"
+                r"chr\(\d+\)\s*\+\s*chr\(\d+\))",
+                _re.IGNORECASE,
+            )
+        ],
         "regex": _re.compile(
             r"(?:eval\s*\(\s*(?:base64|decode|b64decode)\s*\(|"
             r"exec\s*\(\s*(?:compile|__import__)\s*\(|"
             r"chr\(\d+\)\s*\+\s*chr\(\d+\))",
             _re.IGNORECASE,
         ),
+        "min_matches": 1,
     },
     {
         "rule_name": "MaliciousPostInstall",
         "severity": "high",
         "description": "Detects post-install scripts with suspicious network/exfil behavior (not generic setup.py)",
+        "patterns": [
+            _re.compile(r"(?:requests\.|urllib|wget|curl|socket\.)\s*(?:get|post|put|send)", _re.IGNORECASE),
+            _re.compile(r"(?:base64|encode|b64encode)\s*\(.*(?:open|read|password|secret|token)", _re.IGNORECASE),
+            _re.compile(r"(?:stratum\+tcp://|pastebin|transfer\.sh|file\.io|0x0\.st)", _re.IGNORECASE),
+        ],
         "regex": _re.compile(
             r"(?:(?:requests\.|urllib|wget|curl|socket\.)\s*(?:get|post|put|send)|"
             r"(?:base64|encode|b64encode)\s*\(.*(?:open|read|password|secret|token)|"
             r"(?:stratum\+tcp://|pastebin|transfer\.sh|file\.io|0x0\.st))",
             _re.IGNORECASE,
         ),
+        "min_matches": 2,
     },
 ]
 
@@ -407,11 +478,12 @@ def _calculate_entropy(data: str) -> float:
 def _fallback_regex_scan(
     log_path: Optional[str],
     package_dir: Optional[str],
+    exclude_dirs: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Scan files using the embedded regex patterns (yara-python not required).
     Streams files line-by-line to prevent OOM on large files."""
     results: List[Dict[str, Any]] = []
-    files_to_scan = _collect_files(log_path, package_dir)
+    files_to_scan = _collect_files(log_path, package_dir, exclude_dirs=exclude_dirs)
     max_file_size = 2 * 1024 * 1024  # 2 MB per file max
     max_lines = 50000  # 50K lines per file max
 
@@ -425,6 +497,7 @@ def _fallback_regex_scan(
         except OSError:
             continue
 
+        file_submatches: Dict[str, set] = {}
         file_matches: Dict[str, List[str]] = {}  # rule_name -> [matched_strings]
         try:
             with open(fpath, "r", errors="replace") as f:
@@ -432,41 +505,42 @@ def _fallback_regex_scan(
                     if line_num > max_lines:
                         log.debug("Truncated file at %d lines: %s", line_num, fpath)
                         break
-                    for pattern in _FALLBACK_PATTERNS:
-                        matches = pattern["regex"].findall(line)
-                        if matches:
-                            rule = pattern["rule_name"]
-                            if rule == "SuspiciousBase64Payload":
-                                # Issue 3 fix: len() guard removed — the regex already enforces
-                                # {1000,} so it is always True and adds O(N) overhead for nothing.
-                                valid_matches = [
-                                    m for m in matches if _calculate_entropy(m) >= 5.0
-                                ]
-                                if valid_matches:
-                                    file_matches.setdefault(rule, []).extend(
-                                        valid_matches
-                                    )
-                            else:
-                                file_matches.setdefault(rule, []).extend(matches)
+                    for rule in _FALLBACK_PATTERNS:
+                        rule_name = rule["rule_name"]
+                        sub_patterns = rule.get("patterns", [rule["regex"]])
+                        for idx, sub_pat in enumerate(sub_patterns):
+                            matches = sub_pat.findall(line)
+                            if matches:
+                                if rule_name == "SuspiciousBase64Payload":
+                                    valid_matches = [
+                                        m for m in matches if _calculate_entropy(m) >= 5.0
+                                    ]
+                                    if valid_matches:
+                                        file_submatches.setdefault(rule_name, set()).add(idx)
+                                        file_matches.setdefault(rule_name, []).extend(valid_matches)
+                                else:
+                                    file_submatches.setdefault(rule_name, set()).add(idx)
+                                    file_matches.setdefault(rule_name, []).extend(matches)
         except OSError as read_err:
             log.debug("Could not read %s during regex scan: %s", fpath, read_err)
             continue
 
-        if file_matches:
-            for rule_name, matched in file_matches.items():
-                pattern_info = next(
-                    p for p in _FALLBACK_PATTERNS if p["rule_name"] == rule_name
-                )
-                results.append(
-                    {
-                        "rule_name": rule_name,
-                        "severity": pattern_info["severity"],
-                        "description": pattern_info["description"],
-                        "file_path": str(fpath),
-                        "matched_strings": list(set(matched))[:5],  # cap at 5 unique
-                        "matched_offsets": [],  # regex fallback has no byte offsets
-                    }
-                )
+        if file_submatches:
+            for rule in _FALLBACK_PATTERNS:
+                rule_name = rule["rule_name"]
+                matched_idxs = file_submatches.get(rule_name, set())
+                min_req = rule.get("min_matches", 1)
+                if len(matched_idxs) >= min_req:
+                    results.append(
+                        {
+                            "rule_name": rule_name,
+                            "severity": rule["severity"],
+                            "description": rule["description"],
+                            "file_path": str(fpath),
+                            "matched_strings": list(set(file_matches.get(rule_name, [])))[:5],
+                            "matched_offsets": [],
+                        }
+                    )
 
     return results
 
@@ -479,9 +553,11 @@ def _fallback_regex_scan(
 def _collect_files(
     log_path: Optional[str],
     package_dir: Optional[str],
+    exclude_dirs: Optional[set] = None,
 ) -> List[Path]:
     """Gather all files to scan."""
     files: List[Path] = []
+    excluded = set(exclude_dirs) if exclude_dirs is not None else SCAN_EXCLUDE_DIRS
 
     if log_path and Path(log_path).exists():
         lp = Path(log_path)
@@ -489,9 +565,10 @@ def _collect_files(
             files.append(lp)
 
     if package_dir and Path(package_dir).is_dir():
-        for root, dirs, filenames in os.walk(package_dir):
+        pkg_root = Path(package_dir)
+        for root, dirs, filenames in os.walk(pkg_root):
             # Prune excluded directories in-place
-            dirs[:] = [d for d in dirs if d not in SCAN_EXCLUDE_DIRS]
+            dirs[:] = [d for d in dirs if d not in excluded]
 
             for fname in filenames:
                 fpath = Path(root) / fname
@@ -500,11 +577,13 @@ def _collect_files(
                 if fpath.suffix.lower() in SCAN_EXCLUDE_EXTENSIONS:
                     continue
 
-                # Check parent path components to make sure they are not in SCAN_EXCLUDE_DIRS
-                if any(part in SCAN_EXCLUDE_DIRS for part in fpath.parts):
+                # Check directory components ONLY relative to package_dir so parent paths
+                # such as .tracetree/quarantine/<stem>/ never disable scanning.
+                rel_parts = fpath.relative_to(pkg_root).parts[:-1]
+                if any(part in excluded for part in rel_parts):
                     continue
 
-                # Skip very large files (>5 MB) and binary formats we can't scan
+                # Skip very large files (>5 MB)
                 try:
                     if fpath.stat().st_size < 5 * 1024 * 1024:
                         files.append(fpath)

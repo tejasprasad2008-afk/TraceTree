@@ -474,7 +474,13 @@ echo "root:$6$honeypot$zXy...:19000:0:99999:7:::" > /tmp/fake_shadow
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
-pip download "$TARGET" --dest /tmp/pkg > /dev/null 2>&1
+mkdir -p /tmp/pkg /tmp/pkg_extracted
+pip download "$TARGET" --dest /tmp/pkg > /dev/null 2>&1 || true
+for f in /tmp/pkg/*; do
+    if [ -f "$f" ]; then
+        python3 -m zipfile -e "$f" /tmp/pkg_extracted 2>/dev/null || tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
+    fi
+done
 ip link set eth0 down
 
 # Capture pre-install resources
@@ -501,6 +507,13 @@ echo '{"peak_memory_kb": '"$MEM_USED"', "disk_used_kb": '"$DISK_USED"', "file_co
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
+mkdir -p /tmp/pkg /tmp/pkg_extracted
+npm pack "$TARGET" --pack-destination /tmp/pkg > /dev/null 2>&1 || true
+for f in /tmp/pkg/*.tgz; do
+    if [ -f "$f" ]; then
+        tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
+    fi
+done
 npm install "$TARGET" --global --dry-run > /dev/null 2>&1
 ip link set eth0 down
 
@@ -628,70 +641,69 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             except Exception:
                 pass
 
+        log_dir = Path.cwd() / "logs"
+        log_dir.mkdir(exist_ok=True)
+        log_file_name = Path(target).name
+        log_file_path = log_dir / f"{log_file_name}_{target_type}_strace.log"
+
+        # Pull extracted files to quarantine BEFORE strace log lookup and container teardown
+        # so StaticDisassemblyAnalyzer and YARA can still inspect downloaded packages even if strace failed.
+        if target_type in ("zip-malware", "pip", "npm", "mcp"):
+            try:
+                quarantine_base = Path.cwd() / ".tracetree" / "quarantine"
+                quarantine_dir = quarantine_base / log_file_path.stem
+                if quarantine_dir.exists():
+                    shutil.rmtree(quarantine_dir, ignore_errors=True)
+                quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                quarantine_base.chmod(0o700)  # restrict base dir: owner-only
+
+                target_extract_path = "/tmp/malware_extracted" if target_type == "zip-malware" else "/tmp/pkg_extracted"
+                q_stream, _ = container.get_archive(target_extract_path)
+                with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as tmp_tar:
+                    for chunk in q_stream:
+                        tmp_tar.write(chunk)
+                    tmp_tar.seek(0)
+                    with tarfile.open(fileobj=tmp_tar, mode="r:*") as qtar:
+                        _extract_tar_safely(qtar, quarantine_dir)
+
+                # Write sidecar so perform_analysis() knows where to find the files
+                sidecar = log_file_path.with_suffix(".qdir")
+                sidecar.write_text(str(quarantine_dir), encoding="utf-8")
+                console.print(f"[dim]Retained extracted files at {quarantine_dir} for static analysis[/]")
+            except Exception as _qe:
+                log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
+
         try:
             stream, _stat = container.get_archive(log_file_in_container)
-            temp_tar = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-            with open(temp_tar.name, "wb") as f:
+            with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as temp_tar:
                 for chunk in stream:
-                    f.write(chunk)
-
-            log_dir = Path.cwd() / "logs"
-            log_dir.mkdir(exist_ok=True)
-            log_file_name = Path(target).name
-            log_file_path = log_dir / f"{log_file_name}_{target_type}_strace.log"
-
-            with tarfile.open(temp_tar.name) as tar:
-                member = tar.getmembers()[0]
-                extracted_f = tar.extractfile(member)
-                if extracted_f:
-                    raw_data = extracted_f.read()
-                    # For EXE: filter out wine initialization noise from strace log
-                    if target_type == "exe":
-                        raw_data = _filter_wine_noise(raw_data)
-                    with open(log_file_path, "wb") as out_f:
-                        out_f.write(raw_data)
-
-            os.remove(temp_tar.name)
-
-            # For binary target types, pull extracted files to quarantine BEFORE
-            # container teardown so StaticDisassemblyAnalyzer can reach them.
-            # Only zip-malware supported now; dmg/exe can be added later.
-            if target_type == "zip-malware":
-                try:
-                    quarantine_base = Path.cwd() / ".tracetree" / "quarantine"
-                    quarantine_dir = quarantine_base / log_file_path.stem
-                    quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    quarantine_base.chmod(0o700)  # restrict base dir: owner-only
-                    q_stream, _ = container.get_archive("/tmp/malware_extracted")
-                    q_tar_tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-                    with open(q_tar_tmp.name, "wb") as qf:
-                        for chunk in q_stream:
-                            qf.write(chunk)
-                    with tarfile.open(q_tar_tmp.name) as qtar:
-                        _extract_tar_safely(qtar, quarantine_dir)
-                    os.remove(q_tar_tmp.name)
-                    # Write sidecar so perform_analysis() knows where to find the files
-                    sidecar = log_file_path.with_suffix(".qdir")
-                    sidecar.write_text(str(quarantine_dir), encoding="utf-8")
-                    console.print(f"[dim]Retained extracted binary at {quarantine_dir} for static analysis[/]")
-                except Exception as _qe:
-                    log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
+                    temp_tar.write(chunk)
+                temp_tar.seek(0)
+                with tarfile.open(fileobj=temp_tar, mode="r:*") as tar:
+                    member = tar.getmembers()[0]
+                    extracted_f = tar.extractfile(member)
+                    if extracted_f:
+                        raw_data = extracted_f.read()
+                        # For EXE: filter out wine initialization noise from strace log
+                        if target_type == "exe":
+                            raw_data = _filter_wine_noise(raw_data)
+                        with open(log_file_path, "wb") as out_f:
+                            out_f.write(raw_data)
 
             # Also try to retrieve resource monitoring data
             resource_data = {}
             try:
                 res_stream, _ = container.get_archive("/tmp/resources.json")
-                res_tar = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-                with open(res_tar.name, "wb") as f:
+                with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as res_tar:
                     for chunk in res_stream:
-                        f.write(chunk)
-                with tarfile.open(res_tar.name) as tar:
-                    member = tar.getmembers()[0]
-                    extracted_f = tar.extractfile(member)
-                    if extracted_f:
-                        import json as _json
-                        resource_data = _json.loads(extracted_f.read().decode("utf-8"))
-                os.remove(res_tar.name)
+                        res_tar.write(chunk)
+                    res_tar.seek(0)
+                    with tarfile.open(fileobj=res_tar, mode="r:*") as tar:
+                        member = tar.getmembers()[0]
+                        extracted_f = tar.extractfile(member)
+                        if extracted_f:
+                            import json as _json
+                            resource_data = _json.loads(extracted_f.read().decode("utf-8"))
             except Exception:
                 pass  # Resource data is optional
 

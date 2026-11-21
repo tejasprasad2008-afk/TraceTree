@@ -116,7 +116,7 @@ def test_ensure_ollama_and_model(
 
     # Case 1: Everything already set up
     mock_which.return_value = "/usr/local/bin/ollama"
-    mock_alive.side_effect = [True, True] # is_ollama_alive() called twice
+    mock_alive.return_value = True
     mock_response = MagicMock()
     mock_response.json.return_value = {"models": [{"name": "qwen2.5-coder:7b"}]}
     mock_get.return_value = mock_response

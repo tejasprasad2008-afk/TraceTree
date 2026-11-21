@@ -6,7 +6,7 @@ NPM = npm
 ORCHESTRATOR_DIR = orchestrator
 FRONTEND_DIR = frontend
 
-.PHONY: all install build start dev clean help
+.PHONY: all install build start dev clean help paper
 
 all: install build
 
@@ -17,6 +17,7 @@ help:
 	@echo "make build    - Build Orchestrator and Frontend"
 	@echo "make start    - Start Orchestrator and Frontend in production mode"
 	@echo "make dev      - Start Orchestrator and Frontend in development mode"
+	@echo "make paper    - Build USENIX Security '27 academic paper (LaTeX)"
 	@echo "make clean    - Remove build artifacts and node_modules"
 
 install:
@@ -44,6 +45,10 @@ dev:
 	(cd $(ORCHESTRATOR_DIR) && $(NPM) run dev) & \
 	(cd $(FRONTEND_DIR) && $(NPM) run dev) & \
 	wait
+
+paper:
+	@echo "Building USENIX Security '27 Paper..."
+	$(MAKE) -C paper pdf
 
 clean:
 	@echo "Cleaning artifacts..."
