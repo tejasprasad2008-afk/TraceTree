@@ -1,0 +1,670 @@
+"""
+SPDX-License-Identifier: Apache-2.0
+Copyright (C) 2026 TraceTree Authors
+
+eBPF Event Schema & Decoder for TraceTree.
+Directly mirrors ebpf/events.h (Contract Version 1).
+"""
+
+import ctypes
+import ipaddress
+import socket
+from typing import List, Dict, Any, Union, Optional
+from monitor.utils import BENIGN_BINARIES, is_sensitive_path
+
+# Contract Version
+TRACETREE_EVENT_VERSION = 1
+
+# Event Types
+TRACETREE_EVENT_EXEC = 1
+TRACETREE_EVENT_OPENAT = 2
+TRACETREE_EVENT_CONNECT = 3
+TRACETREE_EVENT_PTRACE = 4
+TRACETREE_EVENT_EXIT = 5
+TRACETREE_EVENT_FORK = 6
+TRACETREE_EVENT_LOST = 7
+
+# Header Flags
+TRACETREE_FLAG_TRUNCATED = 1 << 0
+
+# Network Address Classes
+TRACETREE_ADDR_LOOPBACK = 1
+TRACETREE_ADDR_PRIVATE = 2
+TRACETREE_ADDR_PUBLIC = 3
+TRACETREE_ADDR_UNIX = 4
+TRACETREE_ADDR_OTHER = 5
+
+# Lost Reason Codes
+TRACETREE_LOST_RESERVE_FAIL = 1
+TRACETREE_LOST_MEM_LIMIT = 2
+TRACETREE_LOST_FILTER_DROP = 3
+
+# Buffer Dimensions
+TRACETREE_PATH_MAX = 256
+TRACETREE_ARGV_MAX = 512
+TRACETREE_UNIX_PATH_MAX = 108
+
+
+class EbpfDecodeError(ValueError):
+    """Raised when an eBPF event buffer fails validation or decoding."""
+    pass
+
+
+# --------------------------------------------------------------------------- #
+#  ctypes Little-Endian Binary Layouts (Byte-for-byte match to ebpf/events.h)
+# --------------------------------------------------------------------------- #
+
+class EventHeader(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),        # offset 0,  size 4
+        ("event_type", ctypes.c_uint16),     # offset 4,  size 2
+        ("size", ctypes.c_uint16),           # offset 6,  size 2
+        ("flags", ctypes.c_uint32),          # offset 8,  size 4
+        ("cpu", ctypes.c_uint32),            # offset 12, size 4
+        ("ts_ns", ctypes.c_uint64),          # offset 16, size 8
+        ("start_time_ns", ctypes.c_uint64),  # offset 24, size 8
+        ("cgroup_id", ctypes.c_uint64),      # offset 32, size 8
+        ("scope_id", ctypes.c_uint64),       # offset 40, size 8
+        ("tgid", ctypes.c_uint32),           # offset 48, size 4
+        ("tid", ctypes.c_uint32),            # offset 52, size 4
+        ("ppid", ctypes.c_uint32),           # offset 56, size 4
+        ("uid", ctypes.c_uint32),            # offset 60, size 4
+        ("comm", ctypes.c_char * 16),        # offset 64, size 16
+    ]
+
+
+class EventExec(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,   size 80
+        ("retval", ctypes.c_int32),                            # offset 80,  size 4
+        ("filename_len", ctypes.c_uint16),                     # offset 84,  size 2
+        ("argv_len", ctypes.c_uint16),                         # offset 86,  size 2
+        ("filename", ctypes.c_char * TRACETREE_PATH_MAX),      # offset 88,  size 256
+        ("argv", ctypes.c_char * TRACETREE_ARGV_MAX),          # offset 344, size 512
+    ]
+
+
+class EventOpenat(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,   size 80
+        ("dfd", ctypes.c_int32),                               # offset 80,  size 4
+        ("flags", ctypes.c_uint32),                            # offset 84,  size 4
+        ("mode", ctypes.c_uint32),                             # offset 88,  size 4
+        ("retval", ctypes.c_int32),                            # offset 92,  size 4
+        ("path_len", ctypes.c_uint16),                         # offset 96,  size 2
+        ("_pad", ctypes.c_uint16),                             # offset 98,  size 2
+        ("path", ctypes.c_char * TRACETREE_PATH_MAX),          # offset 100, size 256
+        ("_pad2", ctypes.c_uint8 * 4),                         # offset 356, size 4
+    ]
+
+
+class EventConnect(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,   size 80
+        ("sockfd", ctypes.c_int32),                            # offset 80,  size 4
+        ("retval", ctypes.c_int32),                            # offset 84,  size 4
+        ("family", ctypes.c_uint16),                           # offset 88,  size 2
+        ("port", ctypes.c_uint16),                             # offset 90,  size 2
+        ("addr_class", ctypes.c_uint8),                        # offset 92,  size 1
+        ("_pad", ctypes.c_uint8 * 3),                          # offset 93,  size 3
+        ("addr", ctypes.c_uint8 * 16),                         # offset 96,  size 16
+        ("unix_path_len", ctypes.c_uint16),                    # offset 112, size 2
+        ("_pad2", ctypes.c_uint8 * 6),                         # offset 114, size 6
+        ("unix_path", ctypes.c_char * TRACETREE_UNIX_PATH_MAX),# offset 120, size 108
+        ("_pad3", ctypes.c_uint8 * 4),                         # offset 228, size 4
+    ]
+
+
+class EventFork(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,  size 80
+        ("child_tgid", ctypes.c_uint32),                       # offset 80, size 4
+        ("child_tid", ctypes.c_uint32),                        # offset 84, size 4
+        ("child_start_time_ns", ctypes.c_uint64),              # offset 88, size 8
+        ("clone_flags", ctypes.c_uint64),                      # offset 96, size 8
+    ]
+
+
+class EventPtrace(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,   size 80
+        ("request", ctypes.c_int64),                           # offset 80,  size 8
+        ("target_pid", ctypes.c_int64),                        # offset 88,  size 8
+        ("addr", ctypes.c_uint64),                             # offset 96,  size 8
+        ("data", ctypes.c_uint64),                             # offset 104, size 8
+        ("retval", ctypes.c_int64),                            # offset 112, size 8
+    ]
+
+
+class EventExit(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,  size 80
+        ("exit_code", ctypes.c_int32),                         # offset 80, size 4
+        ("signal", ctypes.c_uint32),                           # offset 84, size 4
+        ("is_group_exit", ctypes.c_uint8),                     # offset 88, size 1
+        ("_pad", ctypes.c_uint8 * 7),                          # offset 89, size 7
+    ]
+
+
+class EventLost(ctypes.LittleEndianStructure):
+    _fields_ = [
+        ("header", EventHeader),                               # offset 0,   size 80
+        ("lost_count", ctypes.c_uint64),                       # offset 80,  size 8
+        ("window_start_ns", ctypes.c_uint64),                  # offset 88,  size 8
+        ("window_end_ns", ctypes.c_uint64),                    # offset 96,  size 8
+        ("reason_code", ctypes.c_uint32),                      # offset 104, size 4
+        ("_pad", ctypes.c_uint32),                             # offset 108, size 4
+    ]
+
+
+EVENT_TYPE_TO_STRUCT = {
+    TRACETREE_EVENT_EXEC: EventExec,
+    TRACETREE_EVENT_OPENAT: EventOpenat,
+    TRACETREE_EVENT_CONNECT: EventConnect,
+    TRACETREE_EVENT_PTRACE: EventPtrace,
+    TRACETREE_EVENT_EXIT: EventExit,
+    TRACETREE_EVENT_FORK: EventFork,
+    TRACETREE_EVENT_LOST: EventLost,
+}
+
+EVENT_TYPE_NAMES = {
+    TRACETREE_EVENT_EXEC: "execve",
+    TRACETREE_EVENT_OPENAT: "openat",
+    TRACETREE_EVENT_CONNECT: "connect",
+    TRACETREE_EVENT_PTRACE: "ptrace",
+    TRACETREE_EVENT_EXIT: "exit",
+    TRACETREE_EVENT_FORK: "fork",
+    TRACETREE_EVENT_LOST: "lost",
+}
+
+# Runtime assertions matching C _Static_assert
+assert ctypes.sizeof(EventHeader) == 80, f"EventHeader size {ctypes.sizeof(EventHeader)} != 80"
+assert ctypes.sizeof(EventExec) == 856, f"EventExec size {ctypes.sizeof(EventExec)} != 856"
+assert ctypes.sizeof(EventOpenat) == 360, f"EventOpenat size {ctypes.sizeof(EventOpenat)} != 360"
+assert ctypes.sizeof(EventConnect) == 232, f"EventConnect size {ctypes.sizeof(EventConnect)} != 232"
+assert ctypes.sizeof(EventFork) == 104, f"EventFork size {ctypes.sizeof(EventFork)} != 104"
+assert ctypes.sizeof(EventPtrace) == 120, f"EventPtrace size {ctypes.sizeof(EventPtrace)} != 120"
+assert ctypes.sizeof(EventExit) == 96, f"EventExit size {ctypes.sizeof(EventExit)} != 96"
+assert ctypes.sizeof(EventLost) == 112, f"EventLost size {ctypes.sizeof(EventLost)} != 112"
+
+
+def _decode_string(raw_bytes: bytes, max_len: Optional[int] = None) -> str:
+    """Safely decode null-terminated or bounded byte string."""
+    if max_len is not None and max_len >= 0:
+        raw_bytes = raw_bytes[:max_len]
+    nul_idx = raw_bytes.find(b"\x00")
+    if nul_idx != -1:
+        raw_bytes = raw_bytes[:nul_idx]
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def decode_event(data: bytes) -> Dict[str, Any]:
+    """
+    Decode raw binary bytes from eBPF ring buffer into a typed dictionary.
+
+    Validates:
+    - Buffer length >= EventHeader size
+    - Contract version == TRACETREE_EVENT_VERSION (1)
+    - Buffer length == header.size
+    - Event type is registered
+    - Struct size matches header.size
+
+    Raises:
+        EbpfDecodeError on any validation or format error.
+    """
+    header_size = ctypes.sizeof(EventHeader)
+    if len(data) < header_size:
+        raise EbpfDecodeError(
+            f"Buffer too short for event header: got {len(data)} bytes, minimum is {header_size}"
+        )
+
+    header = EventHeader.from_buffer_copy(data[:header_size])
+
+    if header.version != TRACETREE_EVENT_VERSION:
+        raise EbpfDecodeError(
+            f"Contract version mismatch: got version {header.version}, expected {TRACETREE_EVENT_VERSION}"
+        )
+
+    if header.size != len(data):
+        raise EbpfDecodeError(
+            f"Buffer size mismatch: header specifies {header.size} bytes, but received buffer has {len(data)} bytes"
+        )
+
+    struct_cls = EVENT_TYPE_TO_STRUCT.get(header.event_type)
+    if struct_cls is None:
+        raise EbpfDecodeError(f"Unknown event type: {header.event_type}")
+
+    expected_size = ctypes.sizeof(struct_cls)
+    if header.size != expected_size:
+        raise EbpfDecodeError(
+            f"Struct size mismatch for event type {header.event_type}: expected {expected_size} bytes, header specifies {header.size}"
+        )
+
+    event_inst = struct_cls.from_buffer_copy(data)
+
+    base = {
+        "version": header.version,
+        "event_type": header.event_type,
+        "event_name": EVENT_TYPE_NAMES.get(header.event_type, "unknown"),
+        "size": header.size,
+        "flags": header.flags,
+        "is_truncated": bool(header.flags & TRACETREE_FLAG_TRUNCATED),
+        "cpu": header.cpu,
+        "ts_ns": header.ts_ns,
+        "start_time_ns": header.start_time_ns,
+        "cgroup_id": header.cgroup_id,
+        "scope_id": header.scope_id,
+        "tgid": header.tgid,
+        "tid": header.tid,
+        "ppid": header.ppid,
+        "uid": header.uid,
+        "comm": _decode_string(bytes(header.comm), 16),
+    }
+
+    if header.event_type == TRACETREE_EVENT_EXEC:
+        base.update({
+            "retval": event_inst.retval,
+            "filename_len": event_inst.filename_len,
+            "argv_len": event_inst.argv_len,
+            "filename": _decode_string(bytes(event_inst.filename), event_inst.filename_len),
+            "argv": _decode_string(bytes(event_inst.argv), event_inst.argv_len),
+        })
+
+    elif header.event_type == TRACETREE_EVENT_OPENAT:
+        base.update({
+            "dfd": event_inst.dfd,
+            "flags_raw": event_inst.flags,
+            "mode": event_inst.mode,
+            "retval": event_inst.retval,
+            "path_len": event_inst.path_len,
+            "path": _decode_string(bytes(event_inst.path), event_inst.path_len),
+        })
+
+    elif header.event_type == TRACETREE_EVENT_CONNECT:
+        family = event_inst.family
+        port = event_inst.port
+        addr_bytes = bytes(event_inst.addr)
+        dest_str = ""
+
+        # Format address based on family
+        if family == 2:  # AF_INET (IPv4)
+            try:
+                dest_str = f"{socket.inet_ntop(socket.AF_INET, addr_bytes[:4])}:{port}"
+            except Exception:
+                dest_str = f"ipv4_err:{port}"
+        elif family in (10, 28):  # AF_INET6 (10 Linux, 28 Darwin/BSD)
+            try:
+                dest_str = f"[{socket.inet_ntop(socket.AF_INET6, addr_bytes)}]:{port}"
+            except Exception:
+                dest_str = f"[ipv6_err]:{port}"
+        elif family == 1:  # AF_UNIX
+            unix_p = _decode_string(bytes(event_inst.unix_path), event_inst.unix_path_len)
+            dest_str = unix_p if unix_p else "unix_socket"
+        else:
+            if event_inst.addr_class == TRACETREE_ADDR_UNIX:
+                unix_p = _decode_string(bytes(event_inst.unix_path), event_inst.unix_path_len)
+                dest_str = unix_p if unix_p else "unix_socket"
+            else:
+                dest_str = f"family_{family}:{port}"
+
+        base.update({
+            "sockfd": event_inst.sockfd,
+            "retval": event_inst.retval,
+            "family": family,
+            "port": port,
+            "addr_class": event_inst.addr_class,
+            "addr_bytes": addr_bytes,
+            "destination": dest_str,
+            "unix_path": _decode_string(bytes(event_inst.unix_path), event_inst.unix_path_len),
+        })
+
+    elif header.event_type == TRACETREE_EVENT_FORK:
+        base.update({
+            "child_tgid": event_inst.child_tgid,
+            "child_tid": event_inst.child_tid,
+            "child_start_time_ns": event_inst.child_start_time_ns,
+            "clone_flags": event_inst.clone_flags,
+        })
+
+    elif header.event_type == TRACETREE_EVENT_PTRACE:
+        base.update({
+            "request": event_inst.request,
+            "target_pid": event_inst.target_pid,
+            "addr": event_inst.addr,
+            "data": event_inst.data,
+            "retval": event_inst.retval,
+        })
+
+    elif header.event_type == TRACETREE_EVENT_EXIT:
+        base.update({
+            "exit_code": event_inst.exit_code,
+            "signal": event_inst.signal,
+            "is_group_exit": bool(event_inst.is_group_exit),
+        })
+
+    elif header.event_type == TRACETREE_EVENT_LOST:
+        base.update({
+            "lost_count": event_inst.lost_count,
+            "window_start_ns": event_inst.window_start_ns,
+            "window_end_ns": event_inst.window_end_ns,
+            "reason_code": event_inst.reason_code,
+        })
+
+    return base
+
+
+def encode_event(
+    event_type: int,
+    header_fields: Dict[str, Any],
+    payload_fields: Dict[str, Any],
+) -> bytes:
+    """
+    Synthesize raw binary eBPF event bytes for testing or emulation.
+    Calculates size automatically and zero-fills all explicit padding.
+    """
+    struct_cls = EVENT_TYPE_TO_STRUCT.get(event_type)
+    if struct_cls is None:
+        raise ValueError(f"Unknown event type {event_type}")
+
+    total_size = ctypes.sizeof(struct_cls)
+    inst = struct_cls()
+    ctypes.memset(ctypes.byref(inst), 0, total_size)
+
+    # Populate header
+    inst.header.version = header_fields.get("version", TRACETREE_EVENT_VERSION)
+    inst.header.event_type = event_type
+    inst.header.size = header_fields.get("size", total_size)
+    inst.header.flags = header_fields.get("flags", 0)
+    inst.header.cpu = header_fields.get("cpu", 0)
+    inst.header.ts_ns = header_fields.get("ts_ns", 0)
+    inst.header.start_time_ns = header_fields.get("start_time_ns", 0)
+    inst.header.cgroup_id = header_fields.get("cgroup_id", 0)
+    inst.header.scope_id = header_fields.get("scope_id", 0)
+    inst.header.tgid = header_fields.get("tgid", 0)
+    inst.header.tid = header_fields.get("tid", 0)
+    inst.header.ppid = header_fields.get("ppid", 0)
+    inst.header.uid = header_fields.get("uid", 0)
+
+    comm_b = header_fields.get("comm", "").encode("utf-8")[:15]
+    inst.header.comm = comm_b
+
+    # Populate payload
+    if event_type == TRACETREE_EVENT_EXEC:
+        inst.retval = payload_fields.get("retval", 0)
+        fn_b = payload_fields.get("filename", "").encode("utf-8")[:TRACETREE_PATH_MAX - 1]
+        argv_b = payload_fields.get("argv", "").encode("utf-8")[:TRACETREE_ARGV_MAX - 1]
+        inst.filename_len = payload_fields.get("filename_len", len(fn_b))
+        inst.argv_len = payload_fields.get("argv_len", len(argv_b))
+        inst.filename = fn_b
+        inst.argv = argv_b
+
+    elif event_type == TRACETREE_EVENT_OPENAT:
+        inst.dfd = payload_fields.get("dfd", -100)  # AT_FDCWD
+        inst.flags = payload_fields.get("flags", 0)
+        inst.mode = payload_fields.get("mode", 0)
+        inst.retval = payload_fields.get("retval", 0)
+        path_b = payload_fields.get("path", "").encode("utf-8")[:TRACETREE_PATH_MAX - 1]
+        inst.path_len = payload_fields.get("path_len", len(path_b))
+        inst.path = path_b
+
+    elif event_type == TRACETREE_EVENT_CONNECT:
+        inst.sockfd = payload_fields.get("sockfd", 3)
+        inst.retval = payload_fields.get("retval", 0)
+        inst.family = payload_fields.get("family", 2)
+        inst.port = payload_fields.get("port", 80)
+        inst.addr_class = payload_fields.get("addr_class", TRACETREE_ADDR_PUBLIC)
+        addr_bytes = payload_fields.get("addr_bytes", b"\x00" * 16)
+        for i in range(min(16, len(addr_bytes))):
+            inst.addr[i] = addr_bytes[i]
+        unix_b = payload_fields.get("unix_path", "").encode("utf-8")[:TRACETREE_UNIX_PATH_MAX - 1]
+        inst.unix_path_len = payload_fields.get("unix_path_len", len(unix_b))
+        inst.unix_path = unix_b
+
+    elif event_type == TRACETREE_EVENT_FORK:
+        inst.child_tgid = payload_fields.get("child_tgid", 0)
+        inst.child_tid = payload_fields.get("child_tid", 0)
+        inst.child_start_time_ns = payload_fields.get("child_start_time_ns", 0)
+        inst.clone_flags = payload_fields.get("clone_flags", 0)
+
+    elif event_type == TRACETREE_EVENT_PTRACE:
+        inst.request = payload_fields.get("request", 0)
+        inst.target_pid = payload_fields.get("target_pid", 0)
+        inst.addr = payload_fields.get("addr", 0)
+        inst.data = payload_fields.get("data", 0)
+        inst.retval = payload_fields.get("retval", 0)
+
+    elif event_type == TRACETREE_EVENT_EXIT:
+        inst.exit_code = payload_fields.get("exit_code", 0)
+        inst.signal = payload_fields.get("signal", 0)
+        inst.is_group_exit = 1 if payload_fields.get("is_group_exit", False) else 0
+
+    elif event_type == TRACETREE_EVENT_LOST:
+        inst.lost_count = payload_fields.get("lost_count", 0)
+        inst.window_start_ns = payload_fields.get("window_start_ns", 0)
+        inst.window_end_ns = payload_fields.get("window_end_ns", 0)
+        inst.reason_code = payload_fields.get("reason_code", TRACETREE_LOST_RESERVE_FAIL)
+
+    return bytes(inst)
+
+
+def map_ebpf_to_parsed_data(
+    events: List[Union[bytes, Dict[str, Any]]]
+) -> Dict[str, Any]:
+    """
+    Transform a stream of eBPF events (raw bytes or decoded dicts) into the exact
+    parsed_data dictionary expected by monitor.parser and graph.builder.
+
+    Output schema:
+    {
+        "processes": {pid: {"pid": pid, "command": cmd, "children": [], "network": [], "files": [], "syscall_counts": {}}},
+        "parent_map": {child_pid: parent_pid},
+        "events": [{ "pid": pid, "type": evt_type, "target": target, "severity": sev, "details": details, "timestamp": str, "sequence_id": int, "relative_ms": float, ... }],
+        "flags": [str, ...],
+        "network_destinations": [str, ...],
+        "total_severity_score": float,
+        "has_timestamps": bool,
+        "event_count": int,
+    }
+    """
+    decoded_events: List[Dict[str, Any]] = []
+    for item in events:
+        if isinstance(item, (bytes, bytearray)):
+            decoded_events.append(decode_event(bytes(item)))
+        elif isinstance(item, dict):
+            decoded_events.append(item)
+        else:
+            raise TypeError(f"Expected bytes or dict event, got {type(item)}")
+
+    processes: Dict[str, Dict[str, Any]] = {}
+    parent_map: Dict[str, str] = {}
+    syscalls_executed: List[Dict[str, Any]] = []
+    suspicious_flags: List[str] = []
+    network_destinations: List[str] = []
+    total_severity = 0.0
+
+    first_ts_ns = decoded_events[0]["ts_ns"] if decoded_events else 0
+    sequence_id = 0
+
+    SUSPICIOUS_PORTS = frozenset([
+        4444, 4445, 5555, 8888, 9999, 1337, 31337, 1234, 6666, 6667, 6697,
+        8443, 1080, 9001, 9030,
+    ])
+
+    for evt in decoded_events:
+        sequence_id += 1
+        tgid = evt["tgid"]
+        pid_str = str(tgid)
+        ts_ns = evt.get("ts_ns", 0)
+        relative_ms = ((ts_ns - first_ts_ns) / 1_000_000.0) if first_ts_ns > 0 else 0.0
+        time_str = f"+{relative_ms:.3f}ms"
+
+        # Initialize process record
+        if pid_str not in processes:
+            processes[pid_str] = {
+                "pid": pid_str,
+                "command": evt.get("comm") or f"PID:{pid_str}",
+                "children": [],
+                "network": [],
+                "files": [],
+                "syscall_counts": {},
+            }
+        proc = processes[pid_str]
+
+        evt_type = evt.get("event_type")
+        evt_name = evt.get("event_name", "unknown")
+        proc["syscall_counts"][evt_name] = proc["syscall_counts"].get(evt_name, 0) + 1
+
+        target = ""
+        severity = 0.0
+        details: Dict[str, Any] = {
+            "cgroup_id": evt.get("cgroup_id", 0),
+            "scope_id": evt.get("scope_id", 0),
+            "tid": evt.get("tid", 0),
+            "start_time_ns": evt.get("start_time_ns", 0),
+            "cpu": evt.get("cpu", 0),
+        }
+
+        if evt_type == TRACETREE_EVENT_EXEC:
+            target = evt.get("filename", "")
+            proc["command"] = target.split("/")[-1] if target else proc["command"]
+            is_benign = target in BENIGN_BINARIES or evt.get("retval", 0) < 0
+            if not is_benign and target:
+                severity = 7.0
+                suspicious_flags.append(f"Process {pid_str} spawned unexpected binary: {target}")
+            details.update({
+                "retval": evt.get("retval", 0),
+                "argv": evt.get("argv", ""),
+            })
+
+        elif evt_type == TRACETREE_EVENT_OPENAT:
+            target = evt.get("path", "")
+            if target and target not in proc["files"]:
+                proc["files"].append(target)
+            sensitive = is_sensitive_path(target)
+            if sensitive:
+                severity = 8.0
+                suspicious_flags.append(f"Process {pid_str} accessed sensitive path: {target}")
+            details.update({
+                "sensitive": sensitive,
+                "dfd": evt.get("dfd", 0),
+                "flags": evt.get("flags_raw", 0),
+                "mode": evt.get("mode", 0),
+                "retval": evt.get("retval", 0),
+            })
+
+        elif evt_type == TRACETREE_EVENT_CONNECT:
+            target = evt.get("destination", "")
+            if target and target not in proc["network"]:
+                proc["network"].append(target)
+            if target and target not in network_destinations:
+                network_destinations.append(target)
+
+            addr_class = evt.get("addr_class", TRACETREE_ADDR_OTHER)
+            category = "unknown"
+            risk_score = 0.0
+
+            if addr_class == TRACETREE_ADDR_LOOPBACK:
+                category = "loopback"
+            elif addr_class == TRACETREE_ADDR_PRIVATE:
+                category = "private"
+            elif addr_class == TRACETREE_ADDR_PUBLIC:
+                category = "public"
+                risk_score = 5.0
+                severity = 5.0
+                port = evt.get("port", 0)
+                if port in SUSPICIOUS_PORTS:
+                    risk_score = 9.0
+                    severity = 9.0
+                    suspicious_flags.append(f"Process {pid_str} connected to suspicious port: {port}")
+            elif addr_class == TRACETREE_ADDR_UNIX:
+                category = "unix"
+
+            details.update({
+                "category": category,
+                "risk_score": risk_score,
+                "port": evt.get("port", 0),
+                "family": evt.get("family", 0),
+                "addr_class": addr_class,
+                "sockfd": evt.get("sockfd", 0),
+                "retval": evt.get("retval", 0),
+            })
+
+        elif evt_type == TRACETREE_EVENT_FORK:
+            child_pid_str = str(evt.get("child_tgid", 0))
+            target = f"child_pid={child_pid_str}"
+            parent_map[child_pid_str] = pid_str
+            if child_pid_str not in proc["children"]:
+                proc["children"].append(child_pid_str)
+            severity = 0.5
+            details.update({
+                "child_tgid": evt.get("child_tgid", 0),
+                "child_tid": evt.get("child_tid", 0),
+                "child_start_time_ns": evt.get("child_start_time_ns", 0),
+                "clone_flags": evt.get("clone_flags", 0),
+            })
+
+        elif evt_type == TRACETREE_EVENT_PTRACE:
+            target = f"target_pid={evt.get('target_pid')},req={evt.get('request')}"
+            severity = 9.0
+            suspicious_flags.append(f"ptrace syscall detected in PID {pid_str} — anti-analysis / code injection")
+            details.update({
+                "request": evt.get("request", 0),
+                "target_pid": evt.get("target_pid", 0),
+                "addr": evt.get("addr", 0),
+                "data": evt.get("data", 0),
+                "retval": evt.get("retval", 0),
+            })
+
+        elif evt_type == TRACETREE_EVENT_EXIT:
+            target = f"exit_code={evt.get('exit_code')}"
+            severity = 0.0
+            details.update({
+                "exit_code": evt.get("exit_code", 0),
+                "signal": evt.get("signal", 0),
+                "is_group_exit": evt.get("is_group_exit", False),
+            })
+
+        elif evt_type == TRACETREE_EVENT_LOST:
+            target = f"lost_count={evt.get('lost_count')},reason={evt.get('reason_code')}"
+            severity = 5.0
+            suspicious_flags.append(
+                f"Telemetry loss detected: {evt.get('lost_count')} events dropped (reason {evt.get('reason_code')})"
+            )
+            details.update({
+                "lost_count": evt.get("lost_count", 0),
+                "window_start_ns": evt.get("window_start_ns", 0),
+                "window_end_ns": evt.get("window_end_ns", 0),
+                "reason_code": evt.get("reason_code", 0),
+            })
+
+        total_severity += severity
+
+        # Build output event compatible with monitor.parser._make_event
+        out_event = {
+            "pid": pid_str,
+            "type": evt_name,
+            "target": target,
+            "severity": severity,
+            "details": details,
+            "timestamp": time_str,
+            "sequence_id": sequence_id,
+            "relative_ms": round(relative_ms, 2),
+            "tgid": evt.get("tgid", 0),
+            "tid": evt.get("tid", 0),
+            "start_time_ns": evt.get("start_time_ns", 0),
+            "cgroup_id": evt.get("cgroup_id", 0),
+            "scope_id": evt.get("scope_id", 0),
+            "cpu": evt.get("cpu", 0),
+        }
+        syscalls_executed.append(out_event)
+
+    return {
+        "processes": processes,
+        "parent_map": parent_map,
+        "events": syscalls_executed,
+        "flags": list(set(suspicious_flags)),
+        "network_destinations": network_destinations,
+        "total_severity_score": round(total_severity, 2),
+        "has_timestamps": bool(decoded_events),
+        "event_count": len(syscalls_executed),
+    }

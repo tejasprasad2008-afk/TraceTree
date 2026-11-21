@@ -1,0 +1,469 @@
+"""
+SPDX-License-Identifier: Apache-2.0
+Copyright (C) 2026 TraceTree Authors
+
+Tests for eBPF event schema, ctypes binary layout, decoder, and parsed_data mapping.
+"""
+
+import ctypes
+import pytest
+import socket
+from monitor.ebpf_schema import (
+    TRACETREE_EVENT_VERSION,
+    TRACETREE_EVENT_EXEC,
+    TRACETREE_EVENT_OPENAT,
+    TRACETREE_EVENT_CONNECT,
+    TRACETREE_EVENT_PTRACE,
+    TRACETREE_EVENT_EXIT,
+    TRACETREE_EVENT_FORK,
+    TRACETREE_EVENT_LOST,
+    TRACETREE_FLAG_TRUNCATED,
+    TRACETREE_ADDR_LOOPBACK,
+    TRACETREE_ADDR_PRIVATE,
+    TRACETREE_ADDR_PUBLIC,
+    TRACETREE_ADDR_UNIX,
+    TRACETREE_LOST_RESERVE_FAIL,
+    TRACETREE_LOST_MEM_LIMIT,
+    EventHeader,
+    EventExec,
+    EventOpenat,
+    EventConnect,
+    EventFork,
+    EventPtrace,
+    EventExit,
+    EventLost,
+    EbpfDecodeError,
+    decode_event,
+    encode_event,
+    map_ebpf_to_parsed_data,
+)
+from graph.builder import build_cascade_graph
+
+
+# --------------------------------------------------------------------------- #
+#  Test 1: Byte Layout and Offset Alignment against ebpf/events.h
+# --------------------------------------------------------------------------- #
+
+def test_struct_sizes():
+    """Verify ctypes struct byte sizes match ebpf/events.h _Static_assert."""
+    assert ctypes.sizeof(EventHeader) == 80
+    assert ctypes.sizeof(EventExec) == 856
+    assert ctypes.sizeof(EventOpenat) == 360
+    assert ctypes.sizeof(EventConnect) == 232
+    assert ctypes.sizeof(EventFork) == 104
+    assert ctypes.sizeof(EventPtrace) == 120
+    assert ctypes.sizeof(EventExit) == 96
+    assert ctypes.sizeof(EventLost) == 112
+
+
+def test_struct_field_offsets():
+    """Verify ctypes field offsets match ebpf/events.h _Static_assert offsets."""
+    # Header offsets
+    assert EventHeader.version.offset == 0
+    assert EventHeader.event_type.offset == 4
+    assert EventHeader.size.offset == 6
+    assert EventHeader.flags.offset == 8
+    assert EventHeader.cpu.offset == 12
+    assert EventHeader.ts_ns.offset == 16
+    assert EventHeader.start_time_ns.offset == 24
+    assert EventHeader.cgroup_id.offset == 32
+    assert EventHeader.scope_id.offset == 40
+    assert EventHeader.tgid.offset == 48
+    assert EventHeader.tid.offset == 52
+    assert EventHeader.ppid.offset == 56
+    assert EventHeader.uid.offset == 60
+    assert EventHeader.comm.offset == 64
+
+    # Payload offsets
+    assert EventExec.retval.offset == 80
+    assert EventExec.filename_len.offset == 84
+    assert EventExec.argv_len.offset == 86
+    assert EventExec.filename.offset == 88
+    assert EventExec.argv.offset == 344
+
+    assert EventOpenat.dfd.offset == 80
+    assert EventOpenat.flags.offset == 84
+    assert EventOpenat.mode.offset == 88
+    assert EventOpenat.retval.offset == 92
+    assert EventOpenat.path_len.offset == 96
+    assert EventOpenat.path.offset == 100
+
+    assert EventConnect.sockfd.offset == 80
+    assert EventConnect.retval.offset == 84
+    assert EventConnect.family.offset == 88
+    assert EventConnect.port.offset == 90
+    assert EventConnect.addr_class.offset == 92
+    assert EventConnect.addr.offset == 96
+    assert EventConnect.unix_path_len.offset == 112
+    assert EventConnect.unix_path.offset == 120
+
+    assert EventFork.child_tgid.offset == 80
+    assert EventFork.child_tid.offset == 84
+    assert EventFork.child_start_time_ns.offset == 88
+    assert EventFork.clone_flags.offset == 96
+
+    assert EventPtrace.request.offset == 80
+    assert EventPtrace.target_pid.offset == 88
+    assert EventPtrace.addr.offset == 96
+    assert EventPtrace.data.offset == 104
+    assert EventPtrace.retval.offset == 112
+
+    assert EventExit.exit_code.offset == 80
+    assert EventExit.signal.offset == 84
+    assert EventExit.is_group_exit.offset == 88
+
+    assert EventLost.lost_count.offset == 80
+    assert EventLost.window_start_ns.offset == 88
+    assert EventLost.window_end_ns.offset == 96
+    assert EventLost.reason_code.offset == 104
+
+
+# --------------------------------------------------------------------------- #
+#  Test 2: Round-Trip Serialization & Decoding for Every Event Type
+# --------------------------------------------------------------------------- #
+
+def _sample_header(event_type: int) -> dict:
+    return {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 3,
+        "ts_ns": 1_700_000_000_123_456,
+        "start_time_ns": 1_700_000_000_000_000,
+        "cgroup_id": 123456789012345,
+        "scope_id": 42,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+        "comm": "python3",
+    }
+
+
+def test_roundtrip_exec():
+    header = _sample_header(TRACETREE_EVENT_EXEC)
+    payload = {
+        "retval": 0,
+        "filename": "/usr/bin/curl",
+        "argv": "curl -s https://example.com",
+    }
+    raw = encode_event(TRACETREE_EVENT_EXEC, header, payload)
+    assert len(raw) == 856
+
+    decoded = decode_event(raw)
+    assert decoded["version"] == 1
+    assert decoded["event_type"] == TRACETREE_EVENT_EXEC
+    assert decoded["event_name"] == "execve"
+    assert decoded["cpu"] == 3
+    assert decoded["tgid"] == 1001
+    assert decoded["comm"] == "python3"
+    assert decoded["filename"] == "/usr/bin/curl"
+    assert decoded["argv"] == "curl -s https://example.com"
+    assert decoded["retval"] == 0
+    assert not decoded["is_truncated"]
+
+
+def test_roundtrip_openat():
+    header = _sample_header(TRACETREE_EVENT_OPENAT)
+    payload = {
+        "dfd": -100,
+        "flags": 0o0,  # O_RDONLY
+        "mode": 0,
+        "retval": 4,
+        "path": "/etc/shadow",
+    }
+    raw = encode_event(TRACETREE_EVENT_OPENAT, header, payload)
+    assert len(raw) == 360
+
+    decoded = decode_event(raw)
+    assert decoded["event_type"] == TRACETREE_EVENT_OPENAT
+    assert decoded["dfd"] == -100
+    assert decoded["retval"] == 4
+    assert decoded["path"] == "/etc/shadow"
+
+
+def test_roundtrip_connect_ipv4():
+    header = _sample_header(TRACETREE_EVENT_CONNECT)
+    payload = {
+        "sockfd": 3,
+        "retval": 0,
+        "family": 2,  # AF_INET
+        "port": 443,
+        "addr_class": TRACETREE_ADDR_PUBLIC,
+        "addr_bytes": socket.inet_pton(socket.AF_INET, "93.184.216.34") + b"\x00" * 12,
+    }
+    raw = encode_event(TRACETREE_EVENT_CONNECT, header, payload)
+    assert len(raw) == 232
+
+    decoded = decode_event(raw)
+    assert decoded["event_type"] == TRACETREE_EVENT_CONNECT
+    assert decoded["port"] == 443
+    assert decoded["destination"] == "93.184.216.34:443"
+    assert decoded["addr_class"] == TRACETREE_ADDR_PUBLIC
+
+
+def test_roundtrip_connect_ipv6():
+    header = _sample_header(TRACETREE_EVENT_CONNECT)
+    payload = {
+        "sockfd": 5,
+        "retval": 0,
+        "family": 10,  # AF_INET6
+        "port": 8080,
+        "addr_class": TRACETREE_ADDR_LOOPBACK,
+        "addr_bytes": socket.inet_pton(socket.AF_INET6, "::1"),
+    }
+    raw = encode_event(TRACETREE_EVENT_CONNECT, header, payload)
+    assert len(raw) == 232
+
+    decoded = decode_event(raw)
+    assert decoded["event_type"] == TRACETREE_EVENT_CONNECT
+    assert decoded["port"] == 8080
+    assert decoded["destination"] == "[::1]:8080"
+
+
+def test_roundtrip_connect_unix():
+    header = _sample_header(TRACETREE_EVENT_CONNECT)
+    payload = {
+        "sockfd": 6,
+        "retval": 0,
+        "family": 1,  # AF_UNIX
+        "port": 0,
+        "addr_class": TRACETREE_ADDR_UNIX,
+        "unix_path": "/var/run/docker.sock",
+    }
+    raw = encode_event(TRACETREE_EVENT_CONNECT, header, payload)
+    assert len(raw) == 232
+
+    decoded = decode_event(raw)
+    assert decoded["destination"] == "/var/run/docker.sock"
+    assert decoded["unix_path"] == "/var/run/docker.sock"
+
+
+def test_roundtrip_fork():
+    header = _sample_header(TRACETREE_EVENT_FORK)
+    payload = {
+        "child_tgid": 2002,
+        "child_tid": 2002,
+        "child_start_time_ns": 1_700_000_000_500_000,
+        "clone_flags": 0x1200011,
+    }
+    raw = encode_event(TRACETREE_EVENT_FORK, header, payload)
+    assert len(raw) == 104
+
+    decoded = decode_event(raw)
+    assert decoded["child_tgid"] == 2002
+    assert decoded["child_tid"] == 2002
+    assert decoded["clone_flags"] == 0x1200011
+
+
+def test_roundtrip_ptrace():
+    header = _sample_header(TRACETREE_EVENT_PTRACE)
+    payload = {
+        "request": 16,  # PTRACE_ATTACH
+        "target_pid": 3003,
+        "addr": 0,
+        "data": 0,
+        "retval": 0,
+    }
+    raw = encode_event(TRACETREE_EVENT_PTRACE, header, payload)
+    assert len(raw) == 120
+
+    decoded = decode_event(raw)
+    assert decoded["request"] == 16
+    assert decoded["target_pid"] == 3003
+
+
+def test_roundtrip_exit():
+    header = _sample_header(TRACETREE_EVENT_EXIT)
+    payload = {
+        "exit_code": 137,
+        "signal": 9,
+        "is_group_exit": True,
+    }
+    raw = encode_event(TRACETREE_EVENT_EXIT, header, payload)
+    assert len(raw) == 96
+
+    decoded = decode_event(raw)
+    assert decoded["exit_code"] == 137
+    assert decoded["signal"] == 9
+    assert decoded["is_group_exit"] is True
+
+
+def test_roundtrip_lost():
+    header = _sample_header(TRACETREE_EVENT_LOST)
+    payload = {
+        "lost_count": 150,
+        "window_start_ns": 1_000_000,
+        "window_end_ns": 2_000_000,
+        "reason_code": TRACETREE_LOST_RESERVE_FAIL,
+    }
+    raw = encode_event(TRACETREE_EVENT_LOST, header, payload)
+    assert len(raw) == 112
+
+    decoded = decode_event(raw)
+    assert decoded["lost_count"] == 150
+    assert decoded["reason_code"] == TRACETREE_LOST_RESERVE_FAIL
+
+
+# --------------------------------------------------------------------------- #
+#  Test 3: Reject Bad Data (Version, Size, Truncation, Unknown Type)
+# --------------------------------------------------------------------------- #
+
+def test_reject_short_buffer():
+    with pytest.raises(EbpfDecodeError, match="Buffer too short"):
+        decode_event(b"\x01\x00\x00")
+
+
+def test_reject_wrong_version():
+    header = _sample_header(TRACETREE_EVENT_EXIT)
+    header["version"] = 2  # Not version 1
+    raw = encode_event(TRACETREE_EVENT_EXIT, header, {"exit_code": 0})
+    with pytest.raises(EbpfDecodeError, match="Contract version mismatch: got version 2"):
+        decode_event(raw)
+
+
+def test_reject_buffer_size_mismatch():
+    header = _sample_header(TRACETREE_EVENT_EXIT)
+    raw = bytearray(encode_event(TRACETREE_EVENT_EXIT, header, {"exit_code": 0}))
+    # Corrupt header size field (offset 6)
+    raw[6] = 200
+    with pytest.raises(EbpfDecodeError, match="Buffer size mismatch"):
+        decode_event(bytes(raw))
+
+
+def test_reject_unknown_event_type():
+    header = _sample_header(TRACETREE_EVENT_EXIT)
+    raw = bytearray(encode_event(TRACETREE_EVENT_EXIT, header, {"exit_code": 0}))
+    # Corrupt event_type field (offset 4) to 99
+    raw[4] = 99
+    with pytest.raises(EbpfDecodeError, match="Unknown event type: 99"):
+        decode_event(bytes(raw))
+
+
+def test_handle_truncated_flag():
+    header = _sample_header(TRACETREE_EVENT_EXEC)
+    header["flags"] = TRACETREE_FLAG_TRUNCATED
+    raw = encode_event(TRACETREE_EVENT_EXEC, header, {"filename": "/bin/sh"})
+    decoded = decode_event(raw)
+    assert decoded["is_truncated"] is True
+    assert decoded["flags"] & TRACETREE_FLAG_TRUNCATED
+
+
+# --------------------------------------------------------------------------- #
+#  Test 4: map_ebpf_to_parsed_data Contract Parity
+# --------------------------------------------------------------------------- #
+
+def test_map_ebpf_to_parsed_data_schema():
+    """Verify that mapped output has all keys expected from monitor.parser."""
+    h_exec = _sample_header(TRACETREE_EVENT_EXEC)
+    h_fork = _sample_header(TRACETREE_EVENT_FORK)
+    h_open = _sample_header(TRACETREE_EVENT_OPENAT)
+    h_open["tgid"] = 2002  # Child process opens file
+    h_conn = _sample_header(TRACETREE_EVENT_CONNECT)
+    h_conn["tgid"] = 2002
+    h_ptrace = _sample_header(TRACETREE_EVENT_PTRACE)
+    h_lost = _sample_header(TRACETREE_EVENT_LOST)
+
+    events_raw = [
+        encode_event(TRACETREE_EVENT_EXEC, h_exec, {"filename": "/usr/bin/python3", "argv": "app.py"}),
+        encode_event(TRACETREE_EVENT_FORK, h_fork, {"child_tgid": 2002, "child_tid": 2002}),
+        encode_event(TRACETREE_EVENT_OPENAT, h_open, {"path": "/etc/shadow"}),
+        encode_event(TRACETREE_EVENT_CONNECT, h_conn, {
+            "family": 2,
+            "port": 4444,  # Suspicious port
+            "addr_class": TRACETREE_ADDR_PUBLIC,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "1.2.3.4") + b"\x00" * 12,
+        }),
+        encode_event(TRACETREE_EVENT_PTRACE, h_ptrace, {"target_pid": 1, "request": 16}),
+        encode_event(TRACETREE_EVENT_LOST, h_lost, {"lost_count": 5, "reason_code": 1}),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events_raw)
+
+    # Core required keys
+    assert "processes" in parsed
+    assert "parent_map" in parsed
+    assert "events" in parsed
+    assert "flags" in parsed
+    assert "network_destinations" in parsed
+    assert "total_severity_score" in parsed
+    assert "has_timestamps" in parsed
+    assert "event_count" in parsed
+
+    # Check process tracking
+    assert "1001" in parsed["processes"]
+    assert "2002" in parsed["processes"]
+    assert parsed["parent_map"]["2002"] == "1001"
+    assert "2002" in parsed["processes"]["1001"]["children"]
+    assert "/etc/shadow" in parsed["processes"]["2002"]["files"]
+    assert "1.2.3.4:4444" in parsed["processes"]["2002"]["network"]
+    assert "1.2.3.4:4444" in parsed["network_destinations"]
+
+    # Check flags raised
+    flags_text = " ".join(parsed["flags"])
+    assert "/etc/shadow" in flags_text
+    assert "4444" in flags_text
+    assert "ptrace" in flags_text
+    assert "Telemetry loss" in flags_text
+
+    # Check total severity score accumulated
+    assert parsed["total_severity_score"] > 20.0
+
+
+# --------------------------------------------------------------------------- #
+#  Test 5: Compatibility with graph.builder.build_cascade_graph
+# --------------------------------------------------------------------------- #
+
+def test_feed_into_cascade_graph():
+    """Verify that feeding mapped eBPF events into build_cascade_graph produces a valid DAG."""
+    h_exec = _sample_header(TRACETREE_EVENT_EXEC)
+    h_fork = _sample_header(TRACETREE_EVENT_FORK)
+    h_open = _sample_header(TRACETREE_EVENT_OPENAT)
+    h_open["tgid"] = 2002
+    h_conn = _sample_header(TRACETREE_EVENT_CONNECT)
+    h_conn["tgid"] = 2002
+
+    events_raw = [
+        encode_event(TRACETREE_EVENT_EXEC, h_exec, {"filename": "/usr/bin/python3"}),
+        encode_event(TRACETREE_EVENT_FORK, h_fork, {"child_tgid": 2002, "child_tid": 2002}),
+        encode_event(TRACETREE_EVENT_OPENAT, h_open, {"path": "/etc/passwd"}),
+        encode_event(TRACETREE_EVENT_CONNECT, h_conn, {
+            "family": 2,
+            "port": 80,
+            "addr_class": TRACETREE_ADDR_PUBLIC,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "93.184.216.34") + b"\x00" * 12,
+        }),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events_raw)
+
+    # Invoke downstream cascade graph builder
+    graph_dict = build_cascade_graph(parsed)
+
+    assert "nodes" in graph_dict
+    assert "edges" in graph_dict
+    assert "stats" in graph_dict
+    assert "raw_graph" in graph_dict
+
+    node_ids = {n["data"]["id"] for n in graph_dict["nodes"]}
+    assert "1001" in node_ids
+    assert "2002" in node_ids
+    assert "file_/etc/passwd" in node_ids
+    assert "net_93.184.216.34:80" in node_ids
+
+
+def test_map_mixed_input_types():
+    """Verify map_ebpf_to_parsed_data accepts mixed raw bytes and pre-decoded dicts."""
+    h_exec = _sample_header(TRACETREE_EVENT_EXEC)
+    h_open = _sample_header(TRACETREE_EVENT_OPENAT)
+
+    raw_exec = encode_event(TRACETREE_EVENT_EXEC, h_exec, {"filename": "/bin/ls"})
+    decoded_open = decode_event(encode_event(TRACETREE_EVENT_OPENAT, h_open, {"path": "/tmp/test.txt"}))
+
+    parsed = map_ebpf_to_parsed_data([raw_exec, decoded_open])
+    assert parsed["event_count"] == 2
+    assert "processes" in parsed
+
+
+def test_map_invalid_input_type():
+    with pytest.raises(TypeError, match="Expected bytes or dict event"):
+        map_ebpf_to_parsed_data([12345])  # type: ignore
