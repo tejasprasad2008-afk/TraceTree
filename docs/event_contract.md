@@ -97,7 +97,7 @@ struct tracetree_event_header {
 - `ts_ns`: Monotonic timestamp (`bpf_ktime_get_ns()`) for high-resolution inter-event timing.
 - `start_time_ns`: Process birth monotonic time (`task_struct->start_boottime` or `bpf_ktime_get_ns()` on fork). Combined with `tgid`, forms the composite process key `(tgid, start_time_ns)` to eliminate PID reuse false positives.
 - `cgroup_id`: Full 64-bit cgroup v2 ID (`bpf_get_current_cgroup_id()`). Avoids 32-bit truncation collision bugs present in older tools.
-- `scope_id`: 64-bit ID assigned by userspace during sub-second tool calls (micro-jail scoping).
+- `scope_id`: 64-bit reserved field (default 0). Currently unused; carries no enforcement capability.
 - `tgid`: Thread Group ID (POSIX process ID).
 - `tid`: Thread ID (POSIX thread ID / LWP).
 - `ppid`: Real parent PID (`task_struct->real_parent->tgid`).
@@ -117,6 +117,30 @@ struct tracetree_event_header {
 | `TRACETREE_EVENT_EXIT` | 5 | `struct tracetree_event_exit` | 96 | `sched_process_exit` | `exit_code` (__s32), `signal` (__u32), `is_group_exit` (__u8) | Process lifecycle termination and cleanup tracking. |
 | `TRACETREE_EVENT_FORK` | 6 | `struct tracetree_event_fork` | 104 | `sched_process_fork` | `child_tgid` (__u32), `child_tid` (__u32), `child_start_time_ns` (__u64), `clone_flags` (__u64) | Accurate process hierarchy / tree lineage assembly. |
 | `TRACETREE_EVENT_LOST` | 7 | `struct tracetree_event_lost` | 112 | Ring buffer loss handler / rate limiter | `lost_count` (__u64), `window_start_ns` (__u64), `window_end_ns` (__u64), `reason_code` (__u32) | First-class telemetry for lost events (fail-noisy under load). |
+
+---
+
+### 2.3 Network Address Classification (`TRACETREE_ADDR_*`)
+
+To eliminate expensive userspace IP parsing, the kernel BPF probe pre-classifies IP destinations into five discrete classes:
+
+1. **`TRACETREE_ADDR_LOOPBACK` (1):**
+   - IPv4 loopback subnet: `127.0.0.0/8` (entire CIDR block, including `127.0.0.1` and `127.0.0.53` for systemd-resolved).
+   - IPv6 loopback: `::1/128`.
+   - IPv4-mapped IPv6 loopback: `::ffff:127.0.0.0/104` (e.g. `::ffff:127.0.0.1`).
+2. **`TRACETREE_ADDR_PRIVATE` (2):**
+   - IPv4 RFC 1918 private subnets: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`.
+   - IPv4 Link-Local / Cloud metadata: `169.254.0.0/16` (e.g. AWS/GCP instance metadata endpoint `169.254.169.254`).
+   - IPv6 Unique Local Address (ULA): `fc00::/7`.
+   - IPv6 Link-Local: `fe80::/10`.
+   - IPv4-mapped IPv6 equivalents of the above (e.g. `::ffff:10.0.0.0/104`, `::ffff:169.254.0.0/112`).
+3. **`TRACETREE_ADDR_PUBLIC` (3):**
+   - Globally routable unicast IPv4 and IPv6 addresses.
+   - IPv4-mapped IPv6 public addresses (`::ffff:x.x.x.x` where `x.x.x.x` is public).
+4. **`TRACETREE_ADDR_UNIX` (4):**
+   - `AF_UNIX` domain sockets (filesystem paths or abstract namespace).
+5. **`TRACETREE_ADDR_OTHER` (5):**
+   - Multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255`), unspecified (`0.0.0.0`, `::`), netlink, packet, or unrecognized address family.
 
 ---
 
@@ -177,3 +201,7 @@ The translation from eBPF events to TraceTree's legacy `parsed_data` format is i
 4. **Container Host Noise Isolation:**
    *Strace Limitation:* Strace attached to an entire PID namespace or process subtree, capturing unrelated host or background daemon activity.  
    *eBPF Resolution:* `cgroup_id` provides full 64-bit cgroup v2 filtering, allowing the kernel probe to drop host events at entry before ring buffer allocation.
+5. **Scope ID Status:**
+   *Contract Decision:* `scope_id` in `struct tracetree_event_header` is reserved and unused (default 0). It has **no enforcement capability** in this contract; it exists solely as alignment-preserving reserved space for potential future userspace telemetry correlation.
+6. **IPv4-Mapped IPv6 Normalization:**
+   *Open Question:* In dual-stack Linux sockets (`AF_INET6`), connections to IPv4 destinations are represented as IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`, `::ffff:10.0.0.1`). The kernel probe assigns `TRACETREE_ADDR_LOOPBACK` or `TRACETREE_ADDR_PRIVATE` using prefix matching (`::ffff:127.0.0.0/104`, etc.). The open question for downstream Cytoscape visualization is whether userspace should unmap `::ffff:x.x.x.x` into dotted-quad notation or retain the literal IPv6 string.

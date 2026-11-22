@@ -6,8 +6,11 @@ Tests for eBPF event schema, ctypes binary layout, decoder, and parsed_data mapp
 """
 
 import ctypes
+import os
 import pytest
+import shutil
 import socket
+import subprocess
 from monitor.ebpf_schema import (
     TRACETREE_EVENT_VERSION,
     TRACETREE_EVENT_EXEC,
@@ -467,3 +470,137 @@ def test_map_mixed_input_types():
 def test_map_invalid_input_type():
     with pytest.raises(TypeError, match="Expected bytes or dict event"):
         map_ebpf_to_parsed_data([12345])  # type: ignore
+
+
+# --------------------------------------------------------------------------- #
+#  Test 6: Dynamic C vs Python Layout Parity (Clang Compiler Verification)
+# --------------------------------------------------------------------------- #
+
+def test_c_compiler_layout_parity(tmp_path):
+    """
+    Compile a C binary against ebpf/events.h using clang and dynamically verify
+    that every struct's sizeof and every field's offsetof matches ctypes in monitor.ebpf_schema.
+    Fails immediately if Python layout diverges from C.
+    """
+    clang_path = shutil.which("clang") or shutil.which("gcc")
+    if not clang_path:
+        pytest.skip("Neither clang nor gcc found to verify C struct layout")
+
+    c_program = """
+#include <stdio.h>
+#include <stddef.h>
+#include "ebpf/events.h"
+
+int main() {
+#define DUMP_STRUCT(c_type, py_name) \\
+    printf("STRUCT %s %zu\\n", py_name, sizeof(c_type))
+
+#define DUMP_FIELD(c_type, field, py_name) \\
+    printf("FIELD %s %s %zu\\n", py_name, #field, offsetof(c_type, field))
+
+    DUMP_STRUCT(struct tracetree_event_header, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, version, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, event_type, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, size, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, flags, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, cpu, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, ts_ns, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, start_time_ns, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, cgroup_id, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, scope_id, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, tgid, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, tid, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, ppid, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, uid, "EventHeader");
+    DUMP_FIELD(struct tracetree_event_header, comm, "EventHeader");
+
+    DUMP_STRUCT(struct tracetree_event_exec, "EventExec");
+    DUMP_FIELD(struct tracetree_event_exec, retval, "EventExec");
+    DUMP_FIELD(struct tracetree_event_exec, filename_len, "EventExec");
+    DUMP_FIELD(struct tracetree_event_exec, argv_len, "EventExec");
+    DUMP_FIELD(struct tracetree_event_exec, filename, "EventExec");
+    DUMP_FIELD(struct tracetree_event_exec, argv, "EventExec");
+
+    DUMP_STRUCT(struct tracetree_event_openat, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, dfd, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, flags, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, mode, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, retval, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, path_len, "EventOpenat");
+    DUMP_FIELD(struct tracetree_event_openat, path, "EventOpenat");
+
+    DUMP_STRUCT(struct tracetree_event_connect, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, sockfd, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, retval, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, family, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, port, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, addr_class, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, addr, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, unix_path_len, "EventConnect");
+    DUMP_FIELD(struct tracetree_event_connect, unix_path, "EventConnect");
+
+    DUMP_STRUCT(struct tracetree_event_fork, "EventFork");
+    DUMP_FIELD(struct tracetree_event_fork, child_tgid, "EventFork");
+    DUMP_FIELD(struct tracetree_event_fork, child_tid, "EventFork");
+    DUMP_FIELD(struct tracetree_event_fork, child_start_time_ns, "EventFork");
+    DUMP_FIELD(struct tracetree_event_fork, clone_flags, "EventFork");
+
+    DUMP_STRUCT(struct tracetree_event_ptrace, "EventPtrace");
+    DUMP_FIELD(struct tracetree_event_ptrace, request, "EventPtrace");
+    DUMP_FIELD(struct tracetree_event_ptrace, target_pid, "EventPtrace");
+    DUMP_FIELD(struct tracetree_event_ptrace, addr, "EventPtrace");
+    DUMP_FIELD(struct tracetree_event_ptrace, data, "EventPtrace");
+    DUMP_FIELD(struct tracetree_event_ptrace, retval, "EventPtrace");
+
+    DUMP_STRUCT(struct tracetree_event_exit, "EventExit");
+    DUMP_FIELD(struct tracetree_event_exit, exit_code, "EventExit");
+    DUMP_FIELD(struct tracetree_event_exit, signal, "EventExit");
+    DUMP_FIELD(struct tracetree_event_exit, is_group_exit, "EventExit");
+
+    DUMP_STRUCT(struct tracetree_event_lost, "EventLost");
+    DUMP_FIELD(struct tracetree_event_lost, lost_count, "EventLost");
+    DUMP_FIELD(struct tracetree_event_lost, window_start_ns, "EventLost");
+    DUMP_FIELD(struct tracetree_event_lost, window_end_ns, "EventLost");
+    DUMP_FIELD(struct tracetree_event_lost, reason_code, "EventLost");
+
+    return 0;
+}
+"""
+    c_src = tmp_path / "check_layout.c"
+    bin_file = tmp_path / "check_layout"
+    c_src.write_text(c_program)
+
+    compile_cmd = [clang_path, "-O2", "-I.", str(c_src), "-o", str(bin_file)]
+    res = subprocess.run(compile_cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"Clang compilation failed: {res.stderr}"
+
+    run_res = subprocess.run([str(bin_file)], capture_output=True, text=True)
+    assert run_res.returncode == 0, f"Binary execution failed: {run_res.stderr}"
+
+    py_struct_map = {
+        "EventHeader": EventHeader,
+        "EventExec": EventExec,
+        "EventOpenat": EventOpenat,
+        "EventConnect": EventConnect,
+        "EventFork": EventFork,
+        "EventPtrace": EventPtrace,
+        "EventExit": EventExit,
+        "EventLost": EventLost,
+    }
+
+    for line in run_res.stdout.strip().splitlines():
+        parts = line.split()
+        if parts[0] == "STRUCT":
+            py_name, c_size = parts[1], int(parts[2])
+            py_cls = py_struct_map[py_name]
+            py_size = ctypes.sizeof(py_cls)
+            assert py_size == c_size, f"Size mismatch for {py_name}: Python={py_size}, C={c_size}"
+        elif parts[0] == "FIELD":
+            py_name, field_name, c_offset = parts[1], parts[2], int(parts[3])
+            py_cls = py_struct_map[py_name]
+            field_obj = getattr(py_cls, field_name)
+            py_offset = field_obj.offset
+            assert py_offset == c_offset, (
+                f"Offset mismatch for {py_name}.{field_name}: Python={py_offset}, C={c_offset}"
+            )
+

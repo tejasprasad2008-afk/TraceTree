@@ -28,6 +28,11 @@ TRACETREE_EVENT_LOST = 7
 TRACETREE_FLAG_TRUNCATED = 1 << 0
 
 # Network Address Classes
+# TRACETREE_ADDR_LOOPBACK (1): 127.0.0.0/8, ::1/128, ::ffff:127.0.0.0/104
+# TRACETREE_ADDR_PRIVATE (2): RFC1918 (10/8, 172.16/12, 192.168/16), 169.254/16, fc00::/7, fe80::/10, mapped equivalents
+# TRACETREE_ADDR_PUBLIC (3): Globally routable unicast IPv4/IPv6, mapped public IPv4
+# TRACETREE_ADDR_UNIX (4): AF_UNIX local filesystem or abstract domain sockets
+# TRACETREE_ADDR_OTHER (5): Multicast, broadcast, unspecified (0.0.0.0, ::), netlink, packet, unknown
 TRACETREE_ADDR_LOOPBACK = 1
 TRACETREE_ADDR_PRIVATE = 2
 TRACETREE_ADDR_PUBLIC = 3
@@ -64,7 +69,7 @@ class EventHeader(ctypes.LittleEndianStructure):
         ("ts_ns", ctypes.c_uint64),          # offset 16, size 8
         ("start_time_ns", ctypes.c_uint64),  # offset 24, size 8
         ("cgroup_id", ctypes.c_uint64),      # offset 32, size 8
-        ("scope_id", ctypes.c_uint64),       # offset 40, size 8
+        ("scope_id", ctypes.c_uint64),       # offset 40, size 8 (reserved and unused; no enforcement capability)
         ("tgid", ctypes.c_uint32),           # offset 48, size 4
         ("tid", ctypes.c_uint32),            # offset 52, size 4
         ("ppid", ctypes.c_uint32),           # offset 56, size 4

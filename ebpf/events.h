@@ -47,12 +47,37 @@ typedef int64_t   __s64;
 /* Header Flags */
 #define TRACETREE_FLAG_TRUNCATED (1 << 0) /* Variable-length data was truncated */
 
-/* Network Address Classes */
-#define TRACETREE_ADDR_LOOPBACK 1 /* 127.0.0.0/8, ::1, ::ffff:127.0.0.0/104 */
-#define TRACETREE_ADDR_PRIVATE  2 /* RFC1918 (10/8, 172.16/12, 192.168/16), ULA (fc00::/7), Link-Local (169.254/16, fe80::/10) */
-#define TRACETREE_ADDR_PUBLIC   3 /* Globally routable unicast IPs */
-#define TRACETREE_ADDR_UNIX     4 /* AF_UNIX local socket */
-#define TRACETREE_ADDR_OTHER    5 /* Netlink, packet, unknown */
+/*
+ * Network Address Classes (kernel-computed classification)
+ *
+ * TRACETREE_ADDR_LOOPBACK (1):
+ *   - IPv4 loopback: 127.0.0.0/8 (entire subnet, e.g. 127.0.0.1, 127.0.0.53)
+ *   - IPv6 loopback: ::1/128
+ *   - IPv4-mapped IPv6 loopback: ::ffff:127.0.0.0/104 (e.g. ::ffff:127.0.0.1)
+ *
+ * TRACETREE_ADDR_PRIVATE (2):
+ *   - IPv4 RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+ *   - IPv4 Link-Local / Cloud metadata: 169.254.0.0/16
+ *   - IPv6 Unique Local Address (ULA): fc00::/7
+ *   - IPv6 Link-Local: fe80::/10
+ *   - IPv4-mapped IPv6 equivalents of above (e.g. ::ffff:10.0.0.0/104, ::ffff:169.254.0.0/112)
+ *
+ * TRACETREE_ADDR_PUBLIC (3):
+ *   - Globally routable unicast IPv4 and IPv6 addresses
+ *   - IPv4-mapped IPv6 public addresses (::ffff:x.x.x.x where x.x.x.x is public)
+ *
+ * TRACETREE_ADDR_UNIX (4):
+ *   - AF_UNIX local filesystem or abstract domain sockets
+ *
+ * TRACETREE_ADDR_OTHER (5):
+ *   - Multicast (224.0.0.0/4, ff00::/8), broadcast (255.255.255.255),
+ *     unspecified (0.0.0.0, ::), netlink, packet, or unrecognized family
+ */
+#define TRACETREE_ADDR_LOOPBACK 1
+#define TRACETREE_ADDR_PRIVATE  2
+#define TRACETREE_ADDR_PUBLIC   3
+#define TRACETREE_ADDR_UNIX     4
+#define TRACETREE_ADDR_OTHER    5
 
 /* Lost Reason Codes */
 #define TRACETREE_LOST_RESERVE_FAIL 1 /* Ringbuf reserve failed (-ENOBUFS / full) */
@@ -76,7 +101,7 @@ struct tracetree_event_header {
     __u64 ts_ns;           /* Monotonic timestamp (bpf_ktime_get_ns()) */
     __u64 start_time_ns;   /* Process start timestamp (monotonic) */
     __u64 cgroup_id;       /* Full 64-bit kernel cgroup v2 ID */
-    __u64 scope_id;        /* Reserved for tool-call scoping (default 0) */
+    __u64 scope_id;        /* Reserved and unused (default 0); no enforcement capability */
     __u32 tgid;            /* Thread Group ID (Process ID in userspace) */
     __u32 tid;             /* Thread ID */
     __u32 ppid;            /* Parent Process ID */
