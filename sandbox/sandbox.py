@@ -1,10 +1,15 @@
 import os
+import sys
+import json
+import re
+import threading
 import time
 import tarfile
 import tempfile
 import logging
 import shutil
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 from rich.console import Console
 import subprocess
 
@@ -15,6 +20,230 @@ try:
     import docker
 except ImportError:
     docker = None
+
+try:
+    from monitor.ebpf_engine import (
+        EbpfEngine,
+        check_ebpf_availability,
+        EbpfUnavailable,
+        EbpfLoaderError,
+    )
+except ImportError:
+    class EbpfUnavailable(RuntimeError):
+        """Raised when eBPF monitoring is unavailable (e.g. non-Linux, or loader missing)."""
+        pass
+
+    class EbpfLoaderError(RuntimeError):
+        """Raised when the eBPF loader subprocess fails or terminates unexpectedly."""
+        pass
+
+    def check_ebpf_availability(
+        loader_path: str = "tracetree-loader",
+        enforce_platform: bool = True,
+    ) -> None:
+        if enforce_platform and sys.platform != "linux":
+            raise EbpfUnavailable(
+                f"eBPF engine is only supported on Linux (running on {sys.platform}). "
+                "Suggest using --engine=strace."
+            )
+        resolved = shutil.which(loader_path) or (
+            os.path.isfile(loader_path) and os.access(loader_path, os.X_OK)
+        )
+        if not resolved:
+            raise EbpfUnavailable(
+                f"eBPF loader '{loader_path}' not found or not executable. "
+                "Suggest using --engine=strace."
+            )
+
+    class EbpfEngine:  # type: ignore
+        def __init__(
+            self,
+            cgroup_id: int,
+            loader_path: str = "tracetree-loader",
+            timeout: Optional[float] = None,
+            check_platform: bool = True,
+        ) -> None:
+            if not isinstance(cgroup_id, int) or cgroup_id < 0:
+                raise ValueError(
+                    f"cgroup_id must be a non-negative integer, got {cgroup_id}"
+                )
+            self.cgroup_id: int = cgroup_id
+            self.loader_path: str = loader_path
+            self.timeout: Optional[float] = timeout
+            self.check_platform: bool = check_platform
+            if check_platform:
+                check_ebpf_availability(loader_path=self.loader_path, enforce_platform=True)
+            self.proc = None
+            self.raw_events = []
+            self.parsed_data = None
+            self.stats = {
+                "events_decoded": 0,
+                "resync_count": 0,
+                "corrupt_records_count": 0,
+                "bad_version_count": 0,
+                "bad_size_count": 0,
+                "unconsumed_bytes": 0,
+                "loader_exit_code": None,
+                "loader_stderr": "",
+                "timed_out": False,
+                "errors": [],
+            }
+
+        def start(self) -> None:
+            cmd = [self.loader_path, "--cgroup-id", str(self.cgroup_id)]
+            try:
+                self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except FileNotFoundError as err:
+                raise EbpfUnavailable(
+                    f"Failed to start loader '{self.loader_path}': file not found. "
+                    "Suggest using --engine=strace."
+                ) from err
+            except PermissionError as err:
+                raise EbpfUnavailable(
+                    f"Failed to start loader '{self.loader_path}': permission denied. "
+                    "Suggest using --engine=strace."
+                ) from err
+            except Exception as err:
+                raise EbpfLoaderError(f"Failed to spawn loader process: {err}") from err
+
+        def read_stream(self, timeout: Optional[float] = None):
+            return []
+
+        def stop(self, timeout: float = 3.0) -> int:
+            if self.proc is None:
+                return self.stats.get("loader_exit_code") or 0
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=timeout)
+                except Exception:
+                    self.proc.kill()
+            return self.proc.poll() or 0
+
+        def get_parsed_data(self) -> dict:
+            return {"events": [], "flags": [], "stats": self.stats}
+
+        def run(self, timeout: Optional[float] = None) -> dict:
+            self.start()
+            try:
+                self.read_stream(timeout=timeout)
+            finally:
+                self.stop()
+            return self.get_parsed_data()
+
+
+def check_ebpf_prerequisites(loader_path: str = "tracetree-loader") -> None:
+    """Validate all prerequisites for eBPF engine: Linux, root, BTF, loader."""
+    if sys.platform != "linux":
+        raise EbpfUnavailable(
+            f"eBPF engine is only supported on Linux (running on {sys.platform}). "
+            "Suggest using --engine=strace."
+        )
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise EbpfUnavailable(
+            f"eBPF engine requires root privileges (current UID: {os.geteuid()}). "
+            "Suggest using --engine=strace."
+        )
+    if not os.path.exists("/sys/kernel/btf/vmlinux"):
+        raise EbpfUnavailable(
+            "Kernel BTF (/sys/kernel/btf/vmlinux) is unavailable on this host. "
+            "Suggest using --engine=strace."
+        )
+    check_ebpf_availability(loader_path=loader_path, enforce_platform=True)
+
+
+def find_container_cgroup_id(container, client=None) -> int:
+    """
+    Locate the container's cgroup v2 directory on the host and return its inode number (cgroup id).
+
+    Verified against Docker documentation & cgroup v2 specifications:
+    - Docker systemd driver: /sys/fs/cgroup/system.slice/docker-<id>.scope
+    - Docker cgroupfs driver: /sys/fs/cgroup/docker/<id>
+    - Host process inspection: /proc/<pid>/cgroup (points to relative unified cgroup path)
+    """
+    container_id = getattr(container, "id", None)
+    if not container_id and hasattr(container, "attrs") and isinstance(container.attrs, dict):
+        container_id = container.attrs.get("Id")
+    if not container_id:
+        raise ValueError("Container object has no valid ID")
+
+    cgroup_dir = None
+
+    # Method 1: Check /proc/<pid>/cgroup if host PID is available
+    pid = 0
+    if hasattr(container, "attrs") and isinstance(container.attrs, dict):
+        pid = container.attrs.get("State", {}).get("Pid", 0)
+
+    if pid and pid > 0:
+        proc_cgroup = Path(f"/proc/{pid}/cgroup")
+        if proc_cgroup.exists():
+            try:
+                for line in proc_cgroup.read_text().splitlines():
+                    parts = line.strip().split("::", 1)
+                    if len(parts) == 2 and parts[0] == "0":
+                        rel_path = parts[1].lstrip("/")
+                        candidate = Path("/sys/fs/cgroup") / rel_path
+                        if candidate.is_dir():
+                            cgroup_dir = candidate
+                            break
+            except Exception:
+                pass
+
+    # Method 2: Check based on Docker cgroup driver
+    if not cgroup_dir:
+        driver = "systemd"
+        if client is not None:
+            try:
+                info = client.info() if callable(getattr(client, "info", None)) else {}
+                driver = info.get("CgroupDriver", "systemd")
+            except Exception:
+                pass
+
+        cgroup_parent = ""
+        if hasattr(container, "attrs") and isinstance(container.attrs, dict):
+            cgroup_parent = container.attrs.get("HostConfig", {}).get("CgroupParent", "") or ""
+
+        candidates = []
+        if driver == "systemd":
+            scope = f"docker-{container_id}.scope"
+            if cgroup_parent:
+                candidates.append(Path(f"/sys/fs/cgroup/{cgroup_parent}/{scope}"))
+                candidates.append(Path(f"/sys/fs/cgroup/{cgroup_parent}.slice/{scope}"))
+            candidates.append(Path(f"/sys/fs/cgroup/system.slice/{scope}"))
+            candidates.append(Path(f"/sys/fs/cgroup/{scope}"))
+            candidates.append(Path(f"/sys/fs/cgroup/docker/{container_id}"))
+        else:
+            parent = cgroup_parent or "docker"
+            candidates.append(Path(f"/sys/fs/cgroup/{parent}/{container_id}"))
+            candidates.append(Path(f"/sys/fs/cgroup/docker/{container_id}"))
+            candidates.append(Path(f"/sys/fs/cgroup/system.slice/docker-{container_id}.scope"))
+
+        for cand in candidates:
+            if cand.is_dir():
+                cgroup_dir = cand
+                break
+
+    if not cgroup_dir:
+        raise RuntimeError(
+            f"Could not locate cgroup v2 directory for container {container_id[:12]}. "
+            f"Checked /proc/{pid}/cgroup and standard systemd/cgroupfs locations under /sys/fs/cgroup."
+        )
+
+    stat_result = os.stat(cgroup_dir)
+    return stat_result.st_ino
+
+
+def _strip_strace_commands(script: str) -> str:
+    """Remove in-container strace command invocations so payloads run directly under eBPF."""
+    patterns = [
+        r"strace\s+-[^\s]+\s+-[^\s]+\s+-e\s+trace=[^\s]+\s+-[^\s]+\s+-s\s+\d+\s+-o\s+[^\s]+\s+",
+        r"strace\s+-[^\s]+\s+-e\s+trace=[^\s]+\s+-[^\s]+\s+-s\s+\d+\s+-o\s+[^\s]+\s+",
+        r"strace\s+-[^\s]+\s+-o\s+[^\s]+\s+",
+    ]
+    cleaned = script
+    for pat in patterns:
+        cleaned = re.sub(pat, "", cleaned)
+    return cleaned
 
 
 def _extract_tar_safely(tar: tarfile.TarFile, destination: Path) -> None:
@@ -344,9 +573,17 @@ echo "[zip] Analysis complete" >&2
 # --------------------------------------------------------------------------- #
 
 
-def run_sandbox(target: str, target_type: str = "pip", workspace_root: str = None, env: dict = None, controlled_network: bool = False) -> str:
+def run_sandbox(
+    target: str,
+    target_type: str = "pip",
+    workspace_root: str = None,
+    env: dict = None,
+    controlled_network: bool = False,
+    engine: str = "strace",
+    loader_path: str = "tracetree-loader",
+) -> Union[str, Tuple[str, dict]]:
     """
-    Execute a target package or script inside the isolated strace sandbox.
+    Execute a target package or script inside the isolated sandbox.
 
     Supported target types:
       - pip: Downloads and installs a python package
@@ -358,13 +595,25 @@ def run_sandbox(target: str, target_type: str = "pip", workspace_root: str = Non
       - env: Optional dict of environment variables to inject into the container.
             Example: {"AWS_ACCESS_KEY_ID": "fake", "SECRET_KEY": "test"}
       - controlled_network: If True, skips disconnecting eth0 within the container.
+      - engine: 'strace' (default) or 'ebpf'.
+      - loader_path: Path or name of eBPF loader binary when engine='ebpf'.
 
     Returns:
-        Path to the strace log file, or empty string on failure.
+        For strace: Path to the strace log file, or empty string on failure.
+        For ebpf: Tuple of (Path to json log file, parsed_data dict).
     """
+    if engine not in ("strace", "ebpf"):
+        raise ValueError(f"Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+
+    if engine == "ebpf":
+        check_ebpf_prerequisites(loader_path=loader_path)
+
     mode = os.environ.get("TRACETREE_SANDBOX_MODE", "docker")
 
     if mode == "direct":
+        if engine == "ebpf":
+            console.print("[bold red]Error:[/] Direct execution mode does not support eBPF engine (requires container).")
+            return ""
         # ⚠ WARNING: NO SANDBOX ISOLATION ⚠
         # Direct mode installs and executes the target package on the HOST machine
         # with full network access. There is NO container, NO network drop, and NO
@@ -581,6 +830,10 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         return ""
 
     container = None
+    gate_dir = None
+    ebpf_eng = None
+    stream_thread = None
+    parsed_ebpf_data = None
     try:
         # Load seccomp profile if it exists
         security_opt = []
@@ -597,6 +850,22 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         if controlled_network:
             sandbox_script = sandbox_script.replace("ip link set eth0 down", "echo 'Controlled network: keeping eth0 up'")
             sandbox_script = sandbox_script.replace("ip link set eth0 down 2>/dev/null || true", "echo 'Controlled network: keeping eth0 up'")
+
+        timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
+
+        if engine == "ebpf":
+            gate_dir = tempfile.mkdtemp(prefix="tracetree_gate_")
+            volumes[gate_dir] = {"bind": "/tracetree_gate", "mode": "ro"}
+            # Strip in-container strace command invocations so workload executes directly
+            sandbox_script = _strip_strace_commands(sandbox_script)
+            # Prepend start gate wait so container halts until host attaches eBPF loader
+            gate_wait = (
+                "\n# eBPF start gate: hold workload execution until host loader is attached\n"
+                "while [ ! -f /tracetree_gate/start ]; do\n"
+                "    sleep 0.02\n"
+                "done\n"
+            )
+            sandbox_script = gate_wait + sandbox_script
 
         try:
             container = client.containers.run(
@@ -617,7 +886,28 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             console.print(f"\n[bold red]Execution Error:[/] {e}")
             return ""
 
-        timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
+        if engine == "ebpf":
+            # 1. Resolve container's cgroup v2 id
+            cgroup_id = find_container_cgroup_id(container, client)
+            # 2. Start eBPF loader attached to this cgroup BEFORE workload executes
+            ebpf_eng = EbpfEngine(
+                cgroup_id=cgroup_id,
+                loader_path=loader_path,
+                timeout=timeout,
+                check_platform=False,
+            )
+            ebpf_eng.start()
+            # 3. Release start gate inside container
+            (Path(gate_dir) / "start").touch()
+
+            # 4. Stream events from loader in background thread
+            stream_thread = threading.Thread(
+                target=ebpf_eng.read_stream,
+                kwargs={"timeout": timeout},
+                daemon=True,
+            )
+            stream_thread.start()
+
         start_time = time.time()
         while True:
             container.reload()
@@ -628,6 +918,13 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                 console.print(f"\n[bold red]Timeout Error:[/] Sandbox execution exceeded {timeout}s limit.")
                 break
             time.sleep(1)
+
+        # Stop eBPF loader and collect parsed data
+        if ebpf_eng is not None:
+            ebpf_eng.stop()
+            if stream_thread is not None:
+                stream_thread.join(timeout=3.0)
+            parsed_ebpf_data = ebpf_eng.get_parsed_data()
 
         # Check container exit code for errors
         container.reload()
@@ -672,6 +969,12 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                 console.print(f"[dim]Retained extracted files at {quarantine_dir} for static analysis[/]")
             except Exception as _qe:
                 log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
+
+        if engine == "ebpf":
+            ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
+            with open(ebpf_log_path, "w", encoding="utf-8") as f:
+                json.dump(parsed_ebpf_data or {}, f, indent=2, default=str)
+            return str(ebpf_log_path), (parsed_ebpf_data or {})
 
         try:
             stream, _stat = container.get_archive(log_file_in_container)
@@ -754,6 +1057,13 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             console.print(f"\n[yellow]Warning:[/] No strace log was written for {target}.")
             return ""
     finally:
+        if ebpf_eng is not None:
+            try:
+                ebpf_eng.stop()
+            except Exception:
+                pass
+        if gate_dir and Path(gate_dir).exists():
+            shutil.rmtree(gate_dir, ignore_errors=True)
         if container:
             try:
                 container.remove(force=True)

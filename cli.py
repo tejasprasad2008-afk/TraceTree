@@ -328,7 +328,7 @@ def _purge_stale_quarantine(max_age_days: int = 7) -> None:
                 console.print(f"[dim yellow]Quarantine purge failed for {entry.name}: {_e}[/]")
 
 
-def perform_analysis(target: str, target_type: str, progress, console, workspace_root: str = None, controlled_network: bool = False) -> Tuple[bool, float, dict, dict, list, list, list, dict, Optional[str]]:
+def perform_analysis(target: str, target_type: str, progress, console, workspace_root: str = None, controlled_network: bool = False, engine: str = "strace", loader_path: str = "tracetree-loader") -> Tuple[bool, float, dict, dict, list, list, list, dict, Optional[str]]:
     """Helper to run the full sandbox → parse → graph → ML pipeline for a single target.
 
     Returns:
@@ -354,26 +354,38 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
     yara_matches: list = []
     ngram_data: dict = {}
 
-    task1 = progress.add_task(f"[yellow]Sandboxing {target} ({target_type})...", total=None)
-    log_path = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network)
-    if log_path and Path(log_path).exists():
-        progress.update(task1, description=f"[bold green]✔[/] [dim]Sandbox complete: {Path(log_path).name}[/]")
+    task1 = progress.add_task(f"[yellow]Sandboxing {target} ({target_type}) [{engine}]...", total=None)
+    if engine == "ebpf":
+        sandbox_res = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="ebpf", loader_path=loader_path)
+        if isinstance(sandbox_res, tuple):
+            log_path, parsed_data = sandbox_res
+        else:
+            log_path = sandbox_res
+            parsed_data = None
+        if not parsed_data and (not log_path or not Path(log_path).exists()):
+            progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, log_path
+        progress.update(task1, description=f"[bold green]✔[/] [dim]eBPF monitoring complete: {target}[/]")
     else:
-        progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
-        return False, 0.0, {}, {}, [], [], [], {}, log_path
+        log_path = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="strace")
+        if log_path and Path(log_path).exists():
+            progress.update(task1, description=f"[bold green]✔[/] [dim]Sandbox complete: {Path(log_path).name}[/]")
+        else:
+            progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, log_path
 
-    task2 = progress.add_task(f"[yellow]Parsing {target}...", total=None)
-    try:
-        parsed_data = parse_strace_log(log_path)
-        progress.update(task2, description=f"[bold green]✔[/] [dim]Parsed {len(parsed_data.get('events', []))} events[/]")
+        task2 = progress.add_task(f"[yellow]Parsing {target}...", total=None)
+        try:
+            parsed_data = parse_strace_log(log_path)
+            progress.update(task2, description=f"[bold green]✔[/] [dim]Parsed {len(parsed_data.get('events', []))} events[/]")
 
-        # Extract resource data from log comments
-        resource_data = _extract_resource_data(log_path)
-        if resource_data:
-            parsed_data.setdefault("stats", {}).update(resource_data)
-    except Exception as e:
-        progress.update(task2, description=f"[bold red]✖[/] [dim]Parser failed: {e}[/]")
-        return False, 0.0, {}, {}, [], [], [], {}, log_path
+            # Extract resource data from log comments
+            resource_data = _extract_resource_data(log_path)
+            if resource_data:
+                parsed_data.setdefault("stats", {}).update(resource_data)
+        except Exception as e:
+            progress.update(task2, description=f"[bold red]✖[/] [dim]Parser failed: {e}[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, log_path
 
     # ── Signature matching (best-effort, doesn't block on failure) ──
     try:
@@ -487,8 +499,21 @@ def analyze(
     ai: bool = typer.Option(False, "--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Dry-run mode to print raw LLM prompts/responses"),
     controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
+    engine: str = typer.Option("strace", "--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)"),
 ):
     """Run a behavioral cascade analysis on a suspicious target."""
+    if engine not in ("strace", "ebpf"):
+        console.print(f"[bold red]Error:[/] Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+        raise typer.Exit(1)
+
+    if engine == "ebpf":
+        from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
+        try:
+            check_ebpf_prerequisites()
+        except EbpfUnavailable as e:
+            console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
+            raise typer.Exit(1)
+
     check_docker_preflight()
 
     # ── Background CVE auto-sync (non-blocking, triggers once per 24h) ──
@@ -571,7 +596,7 @@ def analyze(
             console=console,
             transient=False,
         ) as progress:
-            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network)
+            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network, engine=engine)
             verdict = confidence
             risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
             ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
@@ -1557,6 +1582,7 @@ def check(
         help="Output format: 'report' (Rich console) or 'json'.",
     ),
     controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
+    engine: str = typer.Option("strace", "--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)"),
 ):
     """
     Quick on-demand scan of a specific file or command.
@@ -1565,6 +1591,18 @@ def check(
     (via lockfile), sends the check request to it.  Otherwise starts
     a quick one-off analysis.
     """
+    if engine not in ("strace", "ebpf"):
+        console.print(f"[bold red]Error:[/] Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+        raise typer.Exit(1)
+
+    if engine == "ebpf":
+        from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
+        try:
+            check_ebpf_prerequisites()
+        except EbpfUnavailable as e:
+            console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
+            raise typer.Exit(1)
+
     check_docker_preflight()
 
     from mascot.spider import SpiderMascot
@@ -1615,16 +1653,29 @@ def check(
     else:
         target_type = "pip"
 
-    log_path = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network)
-    if not log_path or not Path(log_path).exists():
-        console.print("[bold red]Error:[/] Sandbox failed — check that Docker is running.")
-        return
+    if engine == "ebpf":
+        sandbox_res = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network, engine="ebpf")
+        if isinstance(sandbox_res, tuple):
+            log_path, parsed = sandbox_res
+        else:
+            log_path = sandbox_res
+            parsed = None
+        if not parsed:
+            console.print("[bold red]Error:[/] eBPF sandbox failed — no events captured.")
+            return
+        from graph.builder import build_cascade_graph
+        from ml.detector import detect_anomaly
+    else:
+        log_path = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network, engine="strace")
+        if not log_path or not Path(log_path).exists():
+            console.print("[bold red]Error:[/] Sandbox failed — check that Docker is running.")
+            return
 
-    from monitor.parser import parse_strace_log
-    from graph.builder import build_cascade_graph
-    from ml.detector import detect_anomaly
+        from monitor.parser import parse_strace_log
+        from graph.builder import build_cascade_graph
+        from ml.detector import detect_anomaly
 
-    parsed = parse_strace_log(log_path)
+        parsed = parse_strace_log(log_path)
     graph = build_cascade_graph(parsed)
     verdict = detect_anomaly(graph, parsed)
     is_malicious = verdict.is_malicious
