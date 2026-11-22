@@ -702,11 +702,13 @@ def test_lost_visible_in_graph():
     gap_nodes = [n for n in graph["nodes"] if "gap" in n["data"]["id"] or "GAP" in n["data"]["label"]]
     assert len(gap_nodes) >= 1, "Expected at least one gap marker node in graph"
     assert "42 events lost" in gap_nodes[0]["data"]["label"]
+    assert gap_nodes[0]["data"]["type"] == "gap"
 
     # 3. Gap marker edge connecting to the parent process
     gap_edges = [e for e in graph["edges"] if e["data"]["target"] == gap_nodes[0]["data"]["id"]]
     assert len(gap_edges) >= 1, "Expected an edge connecting process to the gap marker"
     assert gap_edges[0]["data"]["source"] == "1001"
+    assert gap_edges[0]["data"]["label"] == "telemetry_gap"
 
 
 # --------------------------------------------------------------------------- #
@@ -770,4 +772,200 @@ def test_addr_class_carried():
     assert raw_nodes["net_127.0.0.1:80"]["destination_category"] == "loopback"
     assert raw_nodes["net_10.0.0.5:80"]["destination_category"] == "private"
     assert raw_nodes["net_93.184.216.34:443"]["destination_category"] == "public"
+
+
+# --------------------------------------------------------------------------- #
+#  Test 10: Complete Lifecycle PID Reuse with Sub-process Lineage
+# --------------------------------------------------------------------------- #
+
+def test_pid_reuse_full_lifecycle():
+    """
+    Verify complete PID reuse lifecycle:
+    Incarnation A (tgid 1001, start A): exec, openat, connect, exit.
+    Incarnation B (tgid 1001, start B): exec, openat, connect, fork child 2002.
+    Assert B's openat and connect attach to the B key (1001#start_B), not bare 1001.
+    Assert child 2002's parent edge points to B (1001#start_B), not A (1001).
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+    }
+
+    # Incarnation A: start_time_ns = 1_000_000
+    h_A = dict(h_base, tgid=1001, start_time_ns=1_000_000, comm="curl")
+    ev_A_exec = encode_event(TRACETREE_EVENT_EXEC, dict(h_A, ts_ns=1_000_000), {"filename": "/bin/curl", "argv": "curl"})
+    ev_A_open = encode_event(TRACETREE_EVENT_OPENAT, dict(h_A, ts_ns=1_001_000), {"path": "/etc/hosts"})
+    ev_A_conn = encode_event(TRACETREE_EVENT_CONNECT, dict(h_A, ts_ns=1_002_000), {
+        "family": 2, "port": 80, "addr_class": TRACETREE_ADDR_PUBLIC,
+        "addr_bytes": socket.inet_pton(socket.AF_INET, "1.1.1.1") + b"\x00" * 12,
+    })
+    ev_A_exit = encode_event(TRACETREE_EVENT_EXIT, dict(h_A, ts_ns=1_005_000), {"exit_code": 0})
+
+    # Incarnation B: PID 1001 reused at start_time_ns = 2_000_000
+    h_B = dict(h_base, tgid=1001, start_time_ns=2_000_000, comm="python3")
+    ev_B_exec = encode_event(TRACETREE_EVENT_EXEC, dict(h_B, ts_ns=2_000_000), {"filename": "/usr/bin/python3", "argv": "python3"})
+    ev_B_open = encode_event(TRACETREE_EVENT_OPENAT, dict(h_B, ts_ns=2_001_000), {"path": "/etc/shadow"})
+    ev_B_conn = encode_event(TRACETREE_EVENT_CONNECT, dict(h_B, ts_ns=2_002_000), {
+        "family": 2, "port": 443, "addr_class": TRACETREE_ADDR_PUBLIC,
+        "addr_bytes": socket.inet_pton(socket.AF_INET, "2.2.2.2") + b"\x00" * 12,
+    })
+    ev_B_fork = encode_event(TRACETREE_EVENT_FORK, dict(h_B, ts_ns=2_003_000), {
+        "child_tgid": 2002, "child_tid": 2002, "child_start_time_ns": 2_003_000,
+    })
+
+    # Child 2002
+    h_C = dict(h_base, tgid=2002, tid=2002, ppid=1001, start_time_ns=2_003_000, comm="sh")
+    ev_C_exec = encode_event(TRACETREE_EVENT_EXEC, dict(h_C, ts_ns=2_004_000), {"filename": "/bin/sh", "argv": "sh"})
+
+    events = [ev_A_exec, ev_A_open, ev_A_conn, ev_A_exit, ev_B_exec, ev_B_open, ev_B_conn, ev_B_fork, ev_C_exec]
+    parsed = map_ebpf_to_parsed_data(events)
+    graph = build_cascade_graph(parsed)
+
+    key_A = "1001"
+    key_B = "1001#2000000"
+    child_key = "2002"
+
+    # Verify A has only A's resources
+    assert "/etc/hosts" in parsed["processes"][key_A]["files"]
+    assert "1.1.1.1:80" in parsed["processes"][key_A]["network"]
+    assert "/etc/shadow" not in parsed["processes"][key_A]["files"]
+    assert "2.2.2.2:443" not in parsed["processes"][key_A]["network"]
+
+    # Verify B's openat and connect attach to key_B, not key_A
+    assert "/etc/shadow" in parsed["processes"][key_B]["files"]
+    assert "2.2.2.2:443" in parsed["processes"][key_B]["network"]
+    assert "/etc/hosts" not in parsed["processes"][key_B]["files"]
+    assert "1.1.1.1:80" not in parsed["processes"][key_B]["network"]
+
+    # Verify child 2002's parent edge points to B, not A
+    assert parsed["parent_map"][child_key] == key_B
+    clone_edges = [
+        e["data"] for e in graph["edges"]
+        if e["data"]["label"] == "clone" and e["data"]["target"] == child_key
+    ]
+    assert len(clone_edges) == 1
+    assert clone_edges[0]["source"] == key_B, f"Expected parent {key_B}, got {clone_edges[0]['source']}"
+
+
+# --------------------------------------------------------------------------- #
+#  Test 11: Gap Marker Type and Edge Isolation
+# --------------------------------------------------------------------------- #
+
+def test_gap_not_counted_as_process():
+    """
+    Verify that a LOST telemetry gap marker node has type 'gap' and edge label 'telemetry_gap',
+    and does NOT increment the process node count or clone edge count.
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+        "comm": "python3",
+    }
+
+    # Baseline: 1 process, 1 fork (1 child process, 1 clone edge)
+    events_baseline = [
+        encode_event(TRACETREE_EVENT_EXEC, dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000), {
+            "filename": "/usr/bin/python3", "argv": "python3", "retval": 0
+        }),
+        encode_event(TRACETREE_EVENT_FORK, dict(h_base, ts_ns=1_001_000, start_time_ns=1_000_000), {
+            "child_tgid": 2002, "child_tid": 2002, "child_start_time_ns": 1_001_000
+        }),
+    ]
+    parsed_base = map_ebpf_to_parsed_data(events_baseline)
+    graph_base = build_cascade_graph(parsed_base)
+
+    base_process_count = sum(1 for n in graph_base["nodes"] if n["data"]["type"] == "process")
+    base_clone_count = sum(1 for e in graph_base["edges"] if e["data"]["label"] == "clone")
+
+    # With LOST event added
+    events_with_gap = [
+        encode_event(TRACETREE_EVENT_EXEC, dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000), {
+            "filename": "/usr/bin/python3", "argv": "python3", "retval": 0
+        }),
+        encode_event(TRACETREE_EVENT_LOST, dict(h_base, ts_ns=1_000_500, start_time_ns=1_000_000), {
+            "lost_count": 100, "window_start_ns": 1_000_100, "window_end_ns": 1_000_400, "reason_code": TRACETREE_LOST_RESERVE_FAIL
+        }),
+        encode_event(TRACETREE_EVENT_FORK, dict(h_base, ts_ns=1_001_000, start_time_ns=1_000_000), {
+            "child_tgid": 2002, "child_tid": 2002, "child_start_time_ns": 1_001_000
+        }),
+    ]
+    parsed_gap = map_ebpf_to_parsed_data(events_with_gap)
+    graph_gap = build_cascade_graph(parsed_gap)
+
+    gap_nodes = [n for n in graph_gap["nodes"] if n["data"]["type"] == "gap"]
+    assert len(gap_nodes) == 1, "Expected exactly 1 node with type='gap'"
+
+    gap_edges = [e for e in graph_gap["edges"] if e["data"]["label"] == "telemetry_gap"]
+    assert len(gap_edges) == 1, "Expected exactly 1 edge with label='telemetry_gap'"
+
+    gap_process_count = sum(1 for n in graph_gap["nodes"] if n["data"]["type"] == "process")
+    gap_clone_count = sum(1 for e in graph_gap["edges"] if e["data"]["label"] == "clone")
+
+    # Critical assertion: process and clone counts must NOT increase due to gap marker
+    assert gap_process_count == base_process_count, (
+        f"Gap altered process count: base={base_process_count}, with_gap={gap_process_count}"
+    )
+    assert gap_clone_count == base_clone_count, (
+        f"Gap altered clone edge count: base={base_clone_count}, with_gap={gap_clone_count}"
+    )
+
+
+# --------------------------------------------------------------------------- #
+#  Test 12: Cloud Metadata IP (169.254.169.254) Detection & Flagging
+# --------------------------------------------------------------------------- #
+
+def test_metadata_ip_flagged():
+    """
+    Verify connect to 169.254.169.254 (cloud metadata) is flagged with high severity (10.0),
+    marked is_cloud_metadata=True, and categorized as 'cloud_metadata' in the graph.
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+        "comm": "python3",
+    }
+
+    # IPv4 connect to 169.254.169.254:80
+    events = [
+        encode_event(TRACETREE_EVENT_CONNECT, dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000), {
+            "family": 2, "port": 80, "addr_class": TRACETREE_ADDR_PRIVATE,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "169.254.169.254") + b"\x00" * 12,
+        }),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph = build_cascade_graph(parsed)
+
+    event = parsed["events"][0]
+    assert event["severity"] == 10.0
+    assert event["is_cloud_metadata"] is True
+    assert event["details"]["category"] == "cloud_metadata"
+
+    assert any("Cloud metadata service access detected" in f for f in parsed["flags"])
+    assert parsed["total_severity_score"] >= 10.0
+
+    raw_nodes = dict(graph["raw_graph"].nodes(data=True))
+    node_data = raw_nodes["net_169.254.169.254:80"]
+    assert node_data["destination_category"] == "cloud_metadata"
+    assert node_data["severity"] == 10.0
 

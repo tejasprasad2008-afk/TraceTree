@@ -611,7 +611,20 @@ def map_ebpf_to_parsed_data(
             category = "unknown"
             risk_score = 0.0
 
-            if addr_class == TRACETREE_ADDR_LOOPBACK:
+            # Check for cloud metadata address (169.254.169.254 or ::ffff:169.254.169.254)
+            addr_bytes = bytes(evt.get("addr_bytes", b"\x00" * 16))
+            is_metadata = (
+                addr_bytes[:4] == b"\xa9\xfe\xa9\xfe"
+                or (addr_bytes[:12] == b"\x00" * 10 + b"\xff\xff" and addr_bytes[12:16] == b"\xa9\xfe\xa9\xfe")
+                or "169.254.169.254" in target
+            )
+
+            if is_metadata:
+                category = "cloud_metadata"
+                risk_score = 10.0
+                severity = 10.0
+                suspicious_flags.append(f"Cloud metadata service access detected in PID {pid_str}: {target}")
+            elif addr_class == TRACETREE_ADDR_LOOPBACK:
                 category = "loopback"
             elif addr_class == TRACETREE_ADDR_PRIVATE:
                 category = "private"
@@ -634,6 +647,7 @@ def map_ebpf_to_parsed_data(
                 "family": evt.get("family", 0),
                 "addr_class": addr_class,
                 "addr_class_name": ADDR_CLASS_NAMES.get(addr_class, "unknown"),
+                "is_cloud_metadata": is_metadata,
                 "sockfd": evt.get("sockfd", 0),
                 "retval": evt.get("retval", 0),
             })
@@ -646,6 +660,16 @@ def map_ebpf_to_parsed_data(
             parent_map[child_key] = pid_str
             if child_key not in proc["children"]:
                 proc["children"].append(child_key)
+            if child_key not in processes:
+                processes[child_key] = {
+                    "pid": child_key,
+                    "command": "forked",
+                    "type": "process",
+                    "children": [],
+                    "network": [],
+                    "files": [],
+                    "syscall_counts": {},
+                }
             severity = 0.5
             details.update({
                 "child_tgid": child_tgid,
@@ -693,11 +717,12 @@ def map_ebpf_to_parsed_data(
                 "reason_code": reason_code,
                 "reason_str": reason_str,
             })
-            # Gap marker in graph: synthetic node attached to process
+            # Gap marker in graph: synthetic node with type="gap" and edge label="telemetry_gap"
             gap_id = f"gap_{pid_str}_{sequence_id}"
             processes[gap_id] = {
                 "pid": gap_id,
                 "command": f"[GAP: {lost_count} events lost ({reason_str})]",
+                "type": "gap",
                 "children": [],
                 "network": [],
                 "files": [],
@@ -727,6 +752,7 @@ def map_ebpf_to_parsed_data(
             "cpu": evt.get("cpu", 0),
             "addr_class": evt.get("addr_class") if evt_type == TRACETREE_EVENT_CONNECT else None,
             "addr_class_name": ADDR_CLASS_NAMES.get(evt.get("addr_class")) if evt_type == TRACETREE_EVENT_CONNECT else None,
+            "is_cloud_metadata": is_metadata if evt_type == TRACETREE_EVENT_CONNECT else False,
         }
         syscalls_executed.append(out_event)
 
