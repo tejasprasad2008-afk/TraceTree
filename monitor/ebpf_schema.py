@@ -452,6 +452,21 @@ def encode_event(
     return bytes(inst)
 
 
+ADDR_CLASS_NAMES = {
+    TRACETREE_ADDR_LOOPBACK: "loopback",
+    TRACETREE_ADDR_PRIVATE: "private",
+    TRACETREE_ADDR_PUBLIC: "public",
+    TRACETREE_ADDR_UNIX: "unix",
+    TRACETREE_ADDR_OTHER: "other",
+}
+
+LOST_REASON_NAMES = {
+    TRACETREE_LOST_RESERVE_FAIL: "ringbuf_full",
+    TRACETREE_LOST_MEM_LIMIT: "mem_limit",
+    TRACETREE_LOST_FILTER_DROP: "filter_drop",
+}
+
+
 def map_ebpf_to_parsed_data(
     events: List[Union[bytes, Dict[str, Any]]]
 ) -> Dict[str, Any]:
@@ -487,6 +502,31 @@ def map_ebpf_to_parsed_data(
     network_destinations: List[str] = []
     total_severity = 0.0
 
+    # Disambiguate process keys across PID reuse via composite key (tgid, start_time_ns)
+    # The first incarnation of a tgid retains the bare "tgid" string (e.g. "1001") for strace compatibility.
+    # Subsequent incarnations of the same tgid receive a disambiguated key: f"{tgid}#{start_time_ns}".
+    pid_incarnation_map: Dict[Tuple[int, int], str] = {}
+    seen_tgids: Dict[int, int] = {}
+
+    def get_proc_key(t_id: int, s_time: int) -> str:
+        comp_key = (t_id, s_time)
+        if comp_key in pid_incarnation_map:
+            return pid_incarnation_map[comp_key]
+        if t_id not in seen_tgids:
+            key = str(t_id)
+            seen_tgids[t_id] = s_time
+        else:
+            prev_s_time = seen_tgids[t_id]
+            if prev_s_time == 0 and s_time != 0:
+                seen_tgids[t_id] = s_time
+                key = str(t_id)
+            elif s_time == prev_s_time or s_time == 0:
+                key = str(t_id)
+            else:
+                key = f"{t_id}#{s_time}"
+        pid_incarnation_map[comp_key] = key
+        return key
+
     first_ts_ns = decoded_events[0]["ts_ns"] if decoded_events else 0
     sequence_id = 0
 
@@ -498,7 +538,10 @@ def map_ebpf_to_parsed_data(
     for evt in decoded_events:
         sequence_id += 1
         tgid = evt["tgid"]
-        pid_str = str(tgid)
+        start_time_ns = evt.get("start_time_ns", 0)
+        proc_key = get_proc_key(tgid, start_time_ns)
+        pid_str = proc_key
+
         ts_ns = evt.get("ts_ns", 0)
         relative_ms = ((ts_ns - first_ts_ns) / 1_000_000.0) if first_ts_ns > 0 else 0.0
         time_str = f"+{relative_ms:.3f}ms"
@@ -525,7 +568,7 @@ def map_ebpf_to_parsed_data(
             "cgroup_id": evt.get("cgroup_id", 0),
             "scope_id": evt.get("scope_id", 0),
             "tid": evt.get("tid", 0),
-            "start_time_ns": evt.get("start_time_ns", 0),
+            "start_time_ns": start_time_ns,
             "cpu": evt.get("cpu", 0),
         }
 
@@ -590,21 +633,24 @@ def map_ebpf_to_parsed_data(
                 "port": evt.get("port", 0),
                 "family": evt.get("family", 0),
                 "addr_class": addr_class,
+                "addr_class_name": ADDR_CLASS_NAMES.get(addr_class, "unknown"),
                 "sockfd": evt.get("sockfd", 0),
                 "retval": evt.get("retval", 0),
             })
 
         elif evt_type == TRACETREE_EVENT_FORK:
-            child_pid_str = str(evt.get("child_tgid", 0))
-            target = f"child_pid={child_pid_str}"
-            parent_map[child_pid_str] = pid_str
-            if child_pid_str not in proc["children"]:
-                proc["children"].append(child_pid_str)
+            child_tgid = evt.get("child_tgid", 0)
+            child_start_time_ns = evt.get("child_start_time_ns", 0)
+            child_key = get_proc_key(child_tgid, child_start_time_ns)
+            target = f"child_pid={child_key}"
+            parent_map[child_key] = pid_str
+            if child_key not in proc["children"]:
+                proc["children"].append(child_key)
             severity = 0.5
             details.update({
-                "child_tgid": evt.get("child_tgid", 0),
+                "child_tgid": child_tgid,
                 "child_tid": evt.get("child_tid", 0),
-                "child_start_time_ns": evt.get("child_start_time_ns", 0),
+                "child_start_time_ns": child_start_time_ns,
                 "clone_flags": evt.get("clone_flags", 0),
             })
 
@@ -630,17 +676,36 @@ def map_ebpf_to_parsed_data(
             })
 
         elif evt_type == TRACETREE_EVENT_LOST:
-            target = f"lost_count={evt.get('lost_count')},reason={evt.get('reason_code')}"
+            lost_count = evt.get("lost_count", 0)
+            reason_code = evt.get("reason_code", 0)
+            reason_str = LOST_REASON_NAMES.get(reason_code, f"code_{reason_code}")
+            w_start = evt.get("window_start_ns", 0)
+            w_end = evt.get("window_end_ns", 0)
+            target = f"lost_count={lost_count},reason={reason_code}"
             severity = 5.0
             suspicious_flags.append(
-                f"Telemetry loss detected: {evt.get('lost_count')} events dropped (reason {evt.get('reason_code')})"
+                f"Telemetry loss detected: {lost_count} events dropped (reason {reason_code}: {reason_str})"
             )
             details.update({
-                "lost_count": evt.get("lost_count", 0),
-                "window_start_ns": evt.get("window_start_ns", 0),
-                "window_end_ns": evt.get("window_end_ns", 0),
-                "reason_code": evt.get("reason_code", 0),
+                "lost_count": lost_count,
+                "window_start_ns": w_start,
+                "window_end_ns": w_end,
+                "reason_code": reason_code,
+                "reason_str": reason_str,
             })
+            # Gap marker in graph: synthetic node attached to process
+            gap_id = f"gap_{pid_str}_{sequence_id}"
+            processes[gap_id] = {
+                "pid": gap_id,
+                "command": f"[GAP: {lost_count} events lost ({reason_str})]",
+                "children": [],
+                "network": [],
+                "files": [],
+                "syscall_counts": {"lost": 1},
+            }
+            parent_map[gap_id] = pid_str
+            if gap_id not in proc["children"]:
+                proc["children"].append(gap_id)
 
         total_severity += severity
 
@@ -656,10 +721,12 @@ def map_ebpf_to_parsed_data(
             "relative_ms": round(relative_ms, 2),
             "tgid": evt.get("tgid", 0),
             "tid": evt.get("tid", 0),
-            "start_time_ns": evt.get("start_time_ns", 0),
+            "start_time_ns": start_time_ns,
             "cgroup_id": evt.get("cgroup_id", 0),
             "scope_id": evt.get("scope_id", 0),
             "cpu": evt.get("cpu", 0),
+            "addr_class": evt.get("addr_class") if evt_type == TRACETREE_EVENT_CONNECT else None,
+            "addr_class_name": ADDR_CLASS_NAMES.get(evt.get("addr_class")) if evt_type == TRACETREE_EVENT_CONNECT else None,
         }
         syscalls_executed.append(out_event)
 

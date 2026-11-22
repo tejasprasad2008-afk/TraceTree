@@ -150,18 +150,21 @@ The translation from eBPF events to TraceTree's legacy `parsed_data` format is i
 
 | `parsed_data` Field | eBPF Source Field(s) | Transformation / Logic |
 | :--- | :--- | :--- |
-| `processes[pid]["pid"]` | `header.tgid` | Formatted as string `str(header.tgid)`. |
+| `processes[pid]["pid"]` | `header.tgid`, `header.start_time_ns` | Formatted as string `str(header.tgid)` for the first incarnation. Disambiguated as `f"{tgid}#{start_time_ns}"` when PID is reused by a distinct process. |
 | `processes[pid]["command"]` | `exec.filename` or `header.comm` | Basename of executable (`filename.split("/")[-1]`) or fallback `header.comm`. |
 | `processes[pid]["children"]` | `fork.child_tgid` | Appended to parent's children list as string. |
 | `processes[pid]["network"]` | `connect.destination` | Formatted IP:port string (`"1.2.3.4:443"`, `"[::1]:8080"`, or unix socket path). |
 | `processes[pid]["files"]` | `openat.path` | File path string appended to `files` list. |
 | `processes[pid]["syscall_counts"]` | `header.event_type` | Increments count for `"execve"`, `"openat"`, `"connect"`, `"fork"`, `"ptrace"`, `"exit"`, `"lost"`. |
-| `parent_map[child]` | `fork.child_tgid`, `header.tgid` | Sets `parent_map[str(child_tgid)] = str(tgid)`. |
-| `events[i]["pid"]` | `header.tgid` | Process ID string `str(header.tgid)`. |
+| `processes[gap_id]` | `lost.lost_count`, `lost.reason_code` | Synthetic process node `f"gap_{pid}_{seq}"` carrying `[GAP: N events lost (reason)]` to ensure telemetry drops are visually represented in the process graph. |
+| `parent_map[child]` | `fork.child_tgid`, `header.tgid` | Sets `parent_map[child_key] = parent_key`. Also links synthetic gap nodes to parent process. |
+| `events[i]["pid"]` | `header.tgid`, `header.start_time_ns` | Process ID string (bare PID or disambiguated key). |
 | `events[i]["type"]` | `header.event_type` | Mapped to `"execve"`, `"openat"`, `"connect"`, `"fork"`, `"ptrace"`, `"exit"`, `"lost"`. |
 | `events[i]["target"]` | Payload specific | `filename` for exec; `path` for openat; `destination` for connect; `child_pid=X` for fork; `target_pid=X,req=Y` for ptrace; `exit_code=X` for exit. |
 | `events[i]["severity"]` | Payload + threat tables | Evaluated against `BENIGN_BINARIES`, `is_sensitive_path()`, `SUSPICIOUS_PORTS`, and static severity weights (e.g. 9.0 for ptrace). |
-| `events[i]["details"]` | Payload fields + eBPF context | Contains `cgroup_id`, `scope_id`, `tid`, `start_time_ns`, `cpu`, plus syscall details (`sensitive`, `category`, `risk_score`, `port`, `dfd`, etc.). |
+| `events[i]["addr_class"]` | `connect.addr_class` | Integer code (1..5) for connect events; `None` for other events. |
+| `events[i]["addr_class_name"]` | `connect.addr_class` | String name (`"loopback"`, `"private"`, `"public"`, `"unix"`, `"other"`) for connect events; `None` for others. |
+| `events[i]["details"]` | Payload fields + eBPF context | Contains `cgroup_id`, `scope_id`, `tid`, `start_time_ns`, `cpu`, plus syscall details (`sensitive`, `category`, `risk_score`, `port`, `dfd`, `addr_class`, etc.). |
 | `events[i]["timestamp"]` | `header.ts_ns` | Formatted relative timing string (`"+X.XXXms"`). |
 | `events[i]["sequence_id"]` | Monotonic loop counter | 1-based sequential integer. |
 | `events[i]["relative_ms"]` | `header.ts_ns - first_ts_ns` | Monotonic nanoseconds converted to relative milliseconds: `(ts_ns - first_ts_ns) / 1,000,000.0`. |
@@ -192,7 +195,7 @@ The translation from eBPF events to TraceTree's legacy `parsed_data` format is i
 
 1. **PID Recycling Ambiguity:**
    *Strace Limitation:* Strace only outputs integer PIDs. In long-running agent workloads or rapid sub-process spawning, a PID is frequently recycled by the kernel, causing the process tree in `graph/builder.py` to erroneously merge independent lifecycles or create circular clone edges.  
-   *eBPF Resolution:* `struct tracetree_event_header` captures `start_time_ns` (process birth time). Downstream consumers can disambiguate tasks by composite identity `(tgid, start_time_ns)`.
+   *eBPF Resolution:* `struct tracetree_event_header` captures `start_time_ns` (process birth time). In `monitor.ebpf_schema.map_ebpf_to_parsed_data()`, the first incarnation of a PID preserves the bare PID string (e.g. `"1001"`) for backward compatibility with strace pipelines, while any subsequent incarnation with a different `start_time_ns` is disambiguated as `f"{tgid}#{start_time_ns}"` (e.g. `"1001#2000000"`). This guarantees distinct Cytoscape process nodes in the cascade graph.
 2. **Path Truncation Limits:**
    *Design Decision:* `TRACETREE_PATH_MAX` is fixed at 256 bytes to keep structures comfortably under the kernel ringbuf reservation limit without dynamic allocations. For paths exceeding 256 characters, `TRACETREE_FLAG_TRUNCATED` is set in `header.flags`. Downstream consumers receive the leading 255 characters with NUL termination.
 3. **Network DNS vs Raw IP:**
@@ -205,3 +208,5 @@ The translation from eBPF events to TraceTree's legacy `parsed_data` format is i
    *Contract Decision:* `scope_id` in `struct tracetree_event_header` is reserved and unused (default 0). It has **no enforcement capability** in this contract; it exists solely as alignment-preserving reserved space for potential future userspace telemetry correlation.
 6. **IPv4-Mapped IPv6 Normalization:**
    *Open Question:* In dual-stack Linux sockets (`AF_INET6`), connections to IPv4 destinations are represented as IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`, `::ffff:10.0.0.1`). The kernel probe assigns `TRACETREE_ADDR_LOOPBACK` or `TRACETREE_ADDR_PRIVATE` using prefix matching (`::ffff:127.0.0.0/104`, etc.). The open question for downstream Cytoscape visualization is whether userspace should unmap `::ffff:x.x.x.x` into dotted-quad notation or retain the literal IPv6 string.
+7. **LOST Telemetry Visibility in DAG:**
+   *Graph Representation:* When ring buffer drops occur, `map_ebpf_to_parsed_data()` surfaces the drop both in `parsed_data["flags"]` and as a synthetic gap node `gap_<pid>_<seq>` connected via `parent_map` to the originating process. This ensures telemetry gaps are immediately visible in the cascade graph rather than silently omitted.

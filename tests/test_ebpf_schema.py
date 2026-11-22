@@ -604,3 +604,170 @@ int main() {
                 f"Offset mismatch for {py_name}.{field_name}: Python={py_offset}, C={c_offset}"
             )
 
+
+# --------------------------------------------------------------------------- #
+#  Test 7: PID Reuse Disambiguation
+# --------------------------------------------------------------------------- #
+
+def test_pid_reuse_distinct_nodes():
+    """
+    Verify that when a PID is recycled (tgid 1001 at start_time_ns A, then
+    tgid 1001 at start_time_ns B), the mapper emits two distinct process keys
+    and build_cascade_graph creates two distinct process nodes.
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+    }
+
+    # Incarnation A: curl running at birth time 1_000_000
+    h_exec_A = dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000, comm="curl")
+    h_exit_A = dict(h_base, ts_ns=1_005_000, start_time_ns=1_000_000, comm="curl")
+
+    # Incarnation B: python3 reusing PID 1001 at birth time 2_000_000
+    h_exec_B = dict(h_base, ts_ns=2_000_000, start_time_ns=2_000_000, comm="python3")
+
+    events = [
+        encode_event(TRACETREE_EVENT_EXEC, h_exec_A, {"filename": "/bin/curl", "argv": "curl"}),
+        encode_event(TRACETREE_EVENT_EXIT, h_exit_A, {"exit_code": 0}),
+        encode_event(TRACETREE_EVENT_EXEC, h_exec_B, {"filename": "/usr/bin/python3", "argv": "python3"}),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph = build_cascade_graph(parsed)
+
+    # 1. Parsed data processes must have two distinct keys
+    assert "1001" in parsed["processes"], "First incarnation must retain bare PID"
+    reused_key = "1001#2000000"
+    assert reused_key in parsed["processes"], "Second incarnation must have disambiguated key"
+    assert parsed["processes"]["1001"]["command"] == "curl"
+    assert parsed["processes"][reused_key]["command"] == "python3"
+
+    # 2. Graph must contain two distinct process nodes
+    proc_nodes = {n["data"]["id"]: n["data"]["label"] for n in graph["nodes"] if n["data"]["type"] == "process"}
+    assert "1001" in proc_nodes
+    assert reused_key in proc_nodes
+    assert proc_nodes["1001"] == "curl"
+    assert proc_nodes[reused_key] == "python3"
+
+
+# --------------------------------------------------------------------------- #
+#  Test 8: LOST Telemetry Visible in Flags & Graph
+# --------------------------------------------------------------------------- #
+
+def test_lost_visible_in_graph():
+    """
+    Verify that LOST events between normal events are not silently dropped:
+    they must produce an entry in parsed_data["flags"] and a gap marker node in the graph.
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+        "comm": "python3",
+    }
+
+    events = [
+        encode_event(TRACETREE_EVENT_EXEC, dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000), {
+            "filename": "/usr/bin/python3", "argv": "python3", "retval": 0
+        }),
+        encode_event(TRACETREE_EVENT_LOST, dict(h_base, ts_ns=2_000_000, start_time_ns=1_000_000), {
+            "lost_count": 42, "window_start_ns": 1_100_000, "window_end_ns": 1_900_000, "reason_code": TRACETREE_LOST_RESERVE_FAIL
+        }),
+        encode_event(TRACETREE_EVENT_EXIT, dict(h_base, ts_ns=3_000_000, start_time_ns=1_000_000), {
+            "exit_code": 0, "signal": 0, "is_group_exit": True
+        }),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph = build_cascade_graph(parsed)
+
+    # 1. Entry in parsed_data["flags"]
+    assert any("Telemetry loss detected: 42 events dropped" in f for f in parsed["flags"])
+
+    # 2. Gap marker node in the graph
+    gap_nodes = [n for n in graph["nodes"] if "gap" in n["data"]["id"] or "GAP" in n["data"]["label"]]
+    assert len(gap_nodes) >= 1, "Expected at least one gap marker node in graph"
+    assert "42 events lost" in gap_nodes[0]["data"]["label"]
+
+    # 3. Gap marker edge connecting to the parent process
+    gap_edges = [e for e in graph["edges"] if e["data"]["target"] == gap_nodes[0]["data"]["id"]]
+    assert len(gap_edges) >= 1, "Expected an edge connecting process to the gap marker"
+    assert gap_edges[0]["data"]["source"] == "1001"
+
+
+# --------------------------------------------------------------------------- #
+#  Test 9: addr_class Carried to parsed_data and Graph
+# --------------------------------------------------------------------------- #
+
+def test_addr_class_carried():
+    """
+    Verify connect events to 127.0.0.1, 10.0.0.5, and 93.184.216.34 carry
+    addr_class to both parsed_data and destination_category in the graph.
+    """
+    h_base = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 0,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 1001,
+        "tid": 1001,
+        "ppid": 1,
+        "uid": 1000,
+        "comm": "python3",
+    }
+
+    events = [
+        encode_event(TRACETREE_EVENT_CONNECT, dict(h_base, ts_ns=1_000_000, start_time_ns=1_000_000), {
+            "family": 2, "port": 80, "addr_class": TRACETREE_ADDR_LOOPBACK,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "127.0.0.1") + b"\x00" * 12,
+        }),
+        encode_event(TRACETREE_EVENT_CONNECT, dict(h_base, ts_ns=2_000_000, start_time_ns=1_000_000), {
+            "family": 2, "port": 80, "addr_class": TRACETREE_ADDR_PRIVATE,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "10.0.0.5") + b"\x00" * 12,
+        }),
+        encode_event(TRACETREE_EVENT_CONNECT, dict(h_base, ts_ns=3_000_000, start_time_ns=1_000_000), {
+            "family": 2, "port": 443, "addr_class": TRACETREE_ADDR_PUBLIC,
+            "addr_bytes": socket.inet_pton(socket.AF_INET, "93.184.216.34") + b"\x00" * 12,
+        }),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph = build_cascade_graph(parsed)
+
+    # 1. addr_class is carried in parsed_data["events"] (top-level and in details)
+    conn_events = [e for e in parsed["events"] if e["type"] == "connect"]
+    assert len(conn_events) == 3
+
+    assert conn_events[0]["addr_class"] == TRACETREE_ADDR_LOOPBACK
+    assert conn_events[0]["addr_class_name"] == "loopback"
+    assert conn_events[0]["details"]["category"] == "loopback"
+
+    assert conn_events[1]["addr_class"] == TRACETREE_ADDR_PRIVATE
+    assert conn_events[1]["addr_class_name"] == "private"
+    assert conn_events[1]["details"]["category"] == "private"
+
+    assert conn_events[2]["addr_class"] == TRACETREE_ADDR_PUBLIC
+    assert conn_events[2]["addr_class_name"] == "public"
+    assert conn_events[2]["details"]["category"] == "public"
+
+    # 2. destination_category is carried to the graph nodes
+    raw_nodes = dict(graph["raw_graph"].nodes(data=True))
+    assert raw_nodes["net_127.0.0.1:80"]["destination_category"] == "loopback"
+    assert raw_nodes["net_10.0.0.5:80"]["destination_category"] == "private"
+    assert raw_nodes["net_93.184.216.34:443"]["destination_category"] == "public"
+
