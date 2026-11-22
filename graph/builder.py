@@ -49,14 +49,17 @@ def build_cascade_graph(
 
     # 1. Map all processes first
     for pid, proc in processes.items():
+        node_type = proc.get("type", "process")
         label = proc.get("command", f"PID:{pid}")
-        G.add_node(pid, label=label, type="process", severity=0.0, signature_tags=[])
+        G.add_node(pid, label=label, type=node_type, severity=0.0, signature_tags=[])
 
     # 2. Attach Process-to-Process fork/clone lineage
     for child_pid, parent_pid in parent_map.items():
         if parent_pid in G and child_pid in G:
+            child_type = G.nodes[child_pid].get("type")
+            edge_label = "telemetry_gap" if child_type == "gap" else "clone"
             G.add_edge(
-                parent_pid, child_pid, label="clone", severity=1.0, signature_tags=[]
+                parent_pid, child_pid, label=edge_label, severity=1.0, signature_tags=[]
             )
 
     # 3. Inject syscall target nodes with severity weights and signature tags
