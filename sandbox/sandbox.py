@@ -152,81 +152,78 @@ def check_ebpf_prerequisites(loader_path: str = "tracetree-loader") -> None:
     check_ebpf_availability(loader_path=loader_path, enforce_platform=True)
 
 
+def _is_cgroup2_filesystem(cgroup_mount: Path = Path("/sys/fs/cgroup")) -> bool:
+    """Verify that /sys/fs/cgroup is mounted as cgroup2."""
+    mounts = Path("/proc/mounts")
+    if mounts.exists():
+        try:
+            for line in mounts.read_text().splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 3 and parts[1] == str(cgroup_mount) and parts[2] == "cgroup2":
+                    return True
+        except Exception:
+            pass
+    try:
+        st = os.statvfs(str(cgroup_mount))
+        if getattr(st, "f_type", 0) == 0x63677270:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def find_container_cgroup_id(container, client=None) -> int:
     """
     Locate the container's cgroup v2 directory on the host and return its inode number (cgroup id).
 
-    Verified against Docker documentation & cgroup v2 specifications:
-    - Docker systemd driver: /sys/fs/cgroup/system.slice/docker-<id>.scope
-    - Docker cgroupfs driver: /sys/fs/cgroup/docker/<id>
-    - Host process inspection: /proc/<pid>/cgroup (points to relative unified cgroup path)
+    On cgroup v2, computes the inode number of the container's cgroup directory,
+    taken from the 0:: line of /proc/<PID>/cgroup (PID from Docker State.Pid)
+    joined to /sys/fs/cgroup. Fails with a clear error if /sys/fs/cgroup is not cgroup2fs.
     """
+    cgroup_mount = Path("/sys/fs/cgroup")
+    if not _is_cgroup2_filesystem(cgroup_mount):
+        raise RuntimeError(
+            f"{cgroup_mount} is not cgroup2fs (unified cgroup v2 hierarchy is required). "
+            "Suggest using --engine=strace."
+        )
+
     container_id = getattr(container, "id", None)
     if not container_id and hasattr(container, "attrs") and isinstance(container.attrs, dict):
         container_id = container.attrs.get("Id")
-    if not container_id:
-        raise ValueError("Container object has no valid ID")
+    cid_str = container_id[:12] if container_id else "unknown"
 
-    cgroup_dir = None
-
-    # Method 1: Check /proc/<pid>/cgroup if host PID is available
-    pid = 0
+    pid = None
     if hasattr(container, "attrs") and isinstance(container.attrs, dict):
-        pid = container.attrs.get("State", {}).get("Pid", 0)
+        pid = container.attrs.get("State", {}).get("Pid")
 
-    if pid and pid > 0:
-        proc_cgroup = Path(f"/proc/{pid}/cgroup")
-        if proc_cgroup.exists():
-            try:
-                for line in proc_cgroup.read_text().splitlines():
-                    parts = line.strip().split("::", 1)
-                    if len(parts) == 2 and parts[0] == "0":
-                        rel_path = parts[1].lstrip("/")
-                        candidate = Path("/sys/fs/cgroup") / rel_path
-                        if candidate.is_dir():
-                            cgroup_dir = candidate
-                            break
-            except Exception:
-                pass
-
-    # Method 2: Check based on Docker cgroup driver
-    if not cgroup_dir:
-        driver = "systemd"
-        if client is not None:
-            try:
-                info = client.info() if callable(getattr(client, "info", None)) else {}
-                driver = info.get("CgroupDriver", "systemd")
-            except Exception:
-                pass
-
-        cgroup_parent = ""
-        if hasattr(container, "attrs") and isinstance(container.attrs, dict):
-            cgroup_parent = container.attrs.get("HostConfig", {}).get("CgroupParent", "") or ""
-
-        candidates = []
-        if driver == "systemd":
-            scope = f"docker-{container_id}.scope"
-            if cgroup_parent:
-                candidates.append(Path(f"/sys/fs/cgroup/{cgroup_parent}/{scope}"))
-                candidates.append(Path(f"/sys/fs/cgroup/{cgroup_parent}.slice/{scope}"))
-            candidates.append(Path(f"/sys/fs/cgroup/system.slice/{scope}"))
-            candidates.append(Path(f"/sys/fs/cgroup/{scope}"))
-            candidates.append(Path(f"/sys/fs/cgroup/docker/{container_id}"))
-        else:
-            parent = cgroup_parent or "docker"
-            candidates.append(Path(f"/sys/fs/cgroup/{parent}/{container_id}"))
-            candidates.append(Path(f"/sys/fs/cgroup/docker/{container_id}"))
-            candidates.append(Path(f"/sys/fs/cgroup/system.slice/docker-{container_id}.scope"))
-
-        for cand in candidates:
-            if cand.is_dir():
-                cgroup_dir = cand
-                break
-
-    if not cgroup_dir:
+    if not pid or pid <= 0:
         raise RuntimeError(
-            f"Could not locate cgroup v2 directory for container {container_id[:12]}. "
-            f"Checked /proc/{pid}/cgroup and standard systemd/cgroupfs locations under /sys/fs/cgroup."
+            f"Container {cid_str} has no valid host PID in State.Pid (container may not be running)"
+        )
+
+    proc_cgroup = Path(f"/proc/{pid}/cgroup")
+    if not proc_cgroup.exists():
+        raise RuntimeError(f"/proc/{pid}/cgroup does not exist for PID {pid}")
+
+    cgroup_rel_path = None
+    try:
+        for line in proc_cgroup.read_text().splitlines():
+            parts = line.strip().split("::", 1)
+            if len(parts) == 2 and parts[0] == "0":
+                cgroup_rel_path = parts[1].lstrip("/")
+                break
+    except Exception as exc:
+        raise RuntimeError(f"Failed to read /proc/{pid}/cgroup: {exc}") from exc
+
+    if cgroup_rel_path is None:
+        raise RuntimeError(
+            f"No cgroup v2 ('0::') entry found in /proc/{pid}/cgroup for container {cid_str}"
+        )
+
+    cgroup_dir = cgroup_mount / cgroup_rel_path
+    if not cgroup_dir.is_dir():
+        raise RuntimeError(
+            f"Container cgroup directory '{cgroup_dir}' does not exist on /sys/fs/cgroup"
         )
 
     stat_result = os.stat(cgroup_dir)
@@ -901,9 +898,14 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             (Path(gate_dir) / "start").touch()
 
             # 4. Stream events from loader in background thread
+            def _stream_worker():
+                try:
+                    ebpf_eng.read_stream(timeout=timeout)
+                except Exception as exc:
+                    log.debug(f"eBPF stream ingestion stopped: {exc}")
+
             stream_thread = threading.Thread(
-                target=ebpf_eng.read_stream,
-                kwargs={"timeout": timeout},
+                target=_stream_worker,
                 daemon=True,
             )
             stream_thread.start()

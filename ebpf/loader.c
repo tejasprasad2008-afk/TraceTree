@@ -68,17 +68,43 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <cgroup_id>\n", argv[0]);
+    const char *cgroup_str = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cgroup-id") == 0 || strcmp(argv[i], "-c") == 0) {
+            if (i + 1 < argc) {
+                cgroup_str = argv[++i];
+            } else {
+                fprintf(stderr, "Error: %s requires a 64-bit cgroup id argument\n", argv[i]);
+                return 1;
+            }
+        } else if (strncmp(argv[i], "--cgroup-id=", 12) == 0) {
+            cgroup_str = argv[i] + 12;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            fprintf(stderr, "Usage: %s [--cgroup-id <id>] [<cgroup_id>]\n", argv[0]);
+            fprintf(stderr, "  --cgroup-id, -c: 64-bit integer representing target container cgroup v2\n");
+            return 0;
+        } else if (argv[i][0] != '-') {
+            /* Positional argument */
+            cgroup_str = argv[i];
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            fprintf(stderr, "Usage: %s [--cgroup-id <id>] [<cgroup_id>]\n", argv[0]);
+            return 1;
+        }
+    }
+
+    if (!cgroup_str) {
+        fprintf(stderr, "Usage: %s [--cgroup-id <id>] [<cgroup_id>]\n", argv[0]);
         fprintf(stderr, "  cgroup_id: 64-bit integer representing target container cgroup v2\n");
         return 1;
     }
 
     char *endptr = NULL;
     errno = 0;
-    uint64_t cgroup_id = strtoull(argv[1], &endptr, 0);
+    uint64_t cgroup_id = strtoull(cgroup_str, &endptr, 0);
     if (errno != 0 || *endptr != '\0') {
-        fprintf(stderr, "Invalid cgroup_id '%s': must be a valid 64-bit unsigned integer\n", argv[1]);
+        fprintf(stderr, "Invalid cgroup_id '%s': must be a valid 64-bit unsigned integer\n", cgroup_str);
         return 1;
     }
 

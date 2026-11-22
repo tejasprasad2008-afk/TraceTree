@@ -169,74 +169,76 @@ def test_check_ebpf_prerequisites_succeeds_when_all_met():
 
 
 def test_find_container_cgroup_id_via_proc_cgroup():
-    """Verify cgroup lookup via /proc/<pid>/cgroup returns directory inode."""
+    """Verify cgroup lookup via /proc/<pid>/cgroup returns directory inode on cgroup v2."""
     mock_container = MagicMock()
     mock_container.id = "test1234"
     mock_container.attrs = {"Id": "test1234", "State": {"Pid": 12345}}
 
-    with patch.object(Path, "exists", return_value=True), \
+    with patch("sandbox.sandbox._is_cgroup2_filesystem", return_value=True), \
+         patch.object(Path, "exists", return_value=True), \
          patch.object(Path, "read_text", return_value="0::/system.slice/docker-test1234.scope\n"), \
          patch.object(Path, "is_dir", return_value=True), \
          patch("os.stat") as mock_stat:
         mock_stat.return_value.st_ino = 987654321
         inode = find_container_cgroup_id(mock_container)
         assert inode == 987654321
+        mock_stat.assert_called_with(Path("/sys/fs/cgroup/system.slice/docker-test1234.scope"))
 
 
-def test_find_container_cgroup_id_via_systemd_driver(tmp_path):
-    """Verify lookup with Docker systemd driver falls back to /sys/fs/cgroup/system.slice/docker-<id>.scope."""
+def test_find_container_cgroup_id_fails_if_not_cgroup2fs():
+    """Verify RuntimeError is raised with clear message if /sys/fs/cgroup is not cgroup2fs."""
     mock_container = MagicMock()
-    mock_container.id = "abcdef1234567890"
-    mock_container.attrs = {"Id": "abcdef1234567890", "State": {"Pid": 0}, "HostConfig": {"CgroupParent": ""}}
+    mock_container.id = "test1234"
+    mock_container.attrs = {"Id": "test1234", "State": {"Pid": 12345}}
 
-    mock_client = MagicMock()
-    mock_client.info.return_value = {"CgroupDriver": "systemd", "CgroupVersion": "2"}
-
-    target_path = Path("/sys/fs/cgroup/system.slice/docker-abcdef1234567890.scope")
-
-    def mock_is_dir(self):
-        return str(self) == str(target_path)
-
-    with patch.object(Path, "is_dir", mock_is_dir), \
-         patch("os.stat") as mock_stat:
-        mock_stat.return_value.st_ino = 424242
-        inode = find_container_cgroup_id(mock_container, client=mock_client)
-        assert inode == 424242
-        mock_stat.assert_called_with(target_path)
-
-
-def test_find_container_cgroup_id_via_cgroupfs_driver():
-    """Verify lookup with Docker cgroupfs driver checks /sys/fs/cgroup/docker/<id>."""
-    mock_container = MagicMock()
-    mock_container.id = "112233445566"
-    mock_container.attrs = {"Id": "112233445566", "State": {"Pid": 0}, "HostConfig": {"CgroupParent": ""}}
-
-    mock_client = MagicMock()
-    mock_client.info.return_value = {"CgroupDriver": "cgroupfs", "CgroupVersion": "2"}
-
-    target_path = Path("/sys/fs/cgroup/docker/112233445566")
-
-    def mock_is_dir(self):
-        return str(self) == str(target_path)
-
-    with patch.object(Path, "is_dir", mock_is_dir), \
-         patch("os.stat") as mock_stat:
-        mock_stat.return_value.st_ino = 888888
-        inode = find_container_cgroup_id(mock_container, client=mock_client)
-        assert inode == 888888
-        mock_stat.assert_called_with(target_path)
-
-
-def test_find_container_cgroup_id_missing_raises_runtime_error():
-    """Verify RuntimeError is raised if cgroup v2 directory cannot be found."""
-    mock_container = MagicMock()
-    mock_container.id = "notfound1234"
-    mock_container.attrs = {"Id": "notfound1234", "State": {"Pid": 0}}
-
-    with patch.object(Path, "is_dir", return_value=False):
+    with patch("sandbox.sandbox._is_cgroup2_filesystem", return_value=False):
         with pytest.raises(RuntimeError) as exc_info:
             find_container_cgroup_id(mock_container)
-        assert "Could not locate cgroup v2 directory" in str(exc_info.value)
+        assert "is not cgroup2fs" in str(exc_info.value)
+        assert "--engine=strace" in str(exc_info.value)
+
+
+def test_find_container_cgroup_id_fails_if_no_host_pid():
+    """Verify RuntimeError is raised if State.Pid is missing or 0."""
+    mock_container = MagicMock()
+    mock_container.id = "test1234"
+    mock_container.attrs = {"Id": "test1234", "State": {"Pid": 0}}
+
+    with patch("sandbox.sandbox._is_cgroup2_filesystem", return_value=True):
+        with pytest.raises(RuntimeError) as exc_info:
+            find_container_cgroup_id(mock_container)
+        assert "has no valid host PID" in str(exc_info.value)
+
+
+def test_find_container_cgroup_id_fails_if_no_cgroup2_entry():
+    """Verify RuntimeError is raised if /proc/<pid>/cgroup contains no 0:: line."""
+    mock_container = MagicMock()
+    mock_container.id = "test1234"
+    mock_container.attrs = {"Id": "test1234", "State": {"Pid": 12345}}
+
+    v1_cgroup_content = "1:cpu,cpuacct:/docker/test1234\n2:memory:/docker/test1234\n"
+
+    with patch("sandbox.sandbox._is_cgroup2_filesystem", return_value=True), \
+         patch.object(Path, "exists", return_value=True), \
+         patch.object(Path, "read_text", return_value=v1_cgroup_content):
+        with pytest.raises(RuntimeError) as exc_info:
+            find_container_cgroup_id(mock_container)
+        assert "No cgroup v2 ('0::') entry found" in str(exc_info.value)
+
+
+def test_find_container_cgroup_id_fails_if_cgroup_dir_missing():
+    """Verify RuntimeError is raised if the resolved cgroup directory does not exist."""
+    mock_container = MagicMock()
+    mock_container.id = "test1234"
+    mock_container.attrs = {"Id": "test1234", "State": {"Pid": 12345}}
+
+    with patch("sandbox.sandbox._is_cgroup2_filesystem", return_value=True), \
+         patch.object(Path, "exists", return_value=True), \
+         patch.object(Path, "read_text", return_value="0::/system.slice/docker-test1234.scope\n"), \
+         patch.object(Path, "is_dir", return_value=False):
+        with pytest.raises(RuntimeError) as exc_info:
+            find_container_cgroup_id(mock_container)
+        assert "does not exist on /sys/fs/cgroup" in str(exc_info.value)
 
 
 # =========================================================================== #
@@ -375,6 +377,7 @@ def test_run_sandbox_ebpf_teardown_when_container_dies_early():
          patch("sandbox.sandbox.check_ebpf_prerequisites"), \
          patch("sandbox.sandbox.find_container_cgroup_id", return_value=12345), \
          patch("sandbox.sandbox.EbpfEngine.start"), \
+         patch("sandbox.sandbox.EbpfEngine.read_stream"), \
          patch("sandbox.sandbox.EbpfEngine.stop", side_effect=lambda: stopped.append(True)), \
          patch("sandbox.sandbox.EbpfEngine.get_parsed_data", return_value={"events": [], "flags": ["early exit"], "stats": {}}):
 
