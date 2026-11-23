@@ -25,7 +25,7 @@ LOADER_LDFLAGS := -lbpf -lelf -lz
 
 .PHONY: all clean
 
-all: tracetree-loader
+all: tracetree-loader verify_each
 
 # Dump running kernel BTF to vmlinux.h if BTF is present
 vmlinux.h:
@@ -50,5 +50,8 @@ tracetree-loader: loader.c events.h tracetree.skel.h
 
 loader: tracetree-loader
 
+verify_each: verify_each.c
+	$(CC) $(LOADER_CFLAGS) $< -o $@ $(LOADER_LDFLAGS)
+
 clean:
-	rm -f tracetree.bpf.o tracetree.skel.h tracetree-loader loader vmlinux.h
+	rm -f tracetree.bpf.o tracetree.skel.h tracetree-loader loader verify_each vmlinux.h
