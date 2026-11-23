@@ -97,30 +97,67 @@ def build_cascade_graph(
             )
 
         elif evt_type == "openat":
-            node_id = f"file_{target}"
-            sensitive = (
-                event.get("details", {}).get("sensitive", False)
+            details = (
+                event.get("details", {})
                 if isinstance(event.get("details"), dict)
-                else False
+                else {}
             )
-            G.add_node(
-                node_id,
-                label=target,
-                type="file",
-                # Ordinary reads are observability context, not threat evidence.
-                # Giving every file open a 0.5 score made a routine installer that
-                # reads a few dozen files look "high severity" even when the
-                # parser had raised no suspicious flags.
-                severity=8.0 if sensitive else 0.0,
-                signature_tags=tags,
+            is_unresolved = (
+                details.get("relative_unresolved", False)
+                or target.startswith("relative to fd ")
             )
-            G.add_edge(
-                pid,
-                node_id,
-                label="openat",
-                severity=8.0 if sensitive else 0.0,
-                signature_tags=tags,
-            )
+
+            if is_unresolved:
+                dfd_val = details.get("dfd", "unknown")
+                raw_path_val = details.get(
+                    "raw_path",
+                    target.split(": ", 1)[-1] if ": " in target else target,
+                )
+                node_id = f"relative_unresolved_fd{dfd_val}_{raw_path_val}"
+                label = (
+                    target
+                    if target.startswith("relative to fd ")
+                    else f"relative to fd {dfd_val}: {raw_path_val}"
+                )
+                node_tags = sorted(set(tags) | {"relative_unresolved"})
+                edge_tags = sorted(set(tags) | {"relative_unresolved"})
+                G.add_node(
+                    node_id,
+                    label=label,
+                    type="relative_unresolved",
+                    severity=0.0,
+                    signature_tags=node_tags,
+                )
+                edge_kwargs = {
+                    "label": "openat",
+                    "severity": 0.0,
+                    "signature_tags": edge_tags,
+                }
+                if "phase" in event:
+                    edge_kwargs["phase"] = event["phase"]
+                G.add_edge(pid, node_id, **edge_kwargs)
+            else:
+                node_id = f"file_{target}"
+                sensitive = details.get("sensitive", False)
+                G.add_node(
+                    node_id,
+                    label=target,
+                    type="file",
+                    # Ordinary reads are observability context, not threat evidence.
+                    # Giving every file open a 0.5 score made a routine installer that
+                    # reads a few dozen files look "high severity" even when the
+                    # parser had raised no suspicious flags.
+                    severity=8.0 if sensitive else 0.0,
+                    signature_tags=tags,
+                )
+                edge_kwargs = {
+                    "label": "openat",
+                    "severity": 8.0 if sensitive else 0.0,
+                    "signature_tags": tags,
+                }
+                if "phase" in event:
+                    edge_kwargs["phase"] = event["phase"]
+                G.add_edge(pid, node_id, **edge_kwargs)
 
         elif evt_type in ("sendto", "socket"):
             node_id = f"sock_{target}"
@@ -232,6 +269,7 @@ def build_cascade_graph(
                 "signature_tags": d.get("signature_tags", []),
                 "temporal": d.get("temporal", False),
                 "time_delta_ms": d.get("time_delta_ms", 0.0),
+                **({"phase": d["phase"]} if "phase" in d else {}),
             }
         }
         for u, v, d in G.edges(data=True)

@@ -26,7 +26,9 @@ from monitor.ebpf_schema import (
     TRACETREE_EVENT_VERSION,
     TRACETREE_LOST_RESERVE_FAIL,
     encode_event,
+    map_ebpf_to_parsed_data,
 )
+from graph.builder import build_cascade_graph
 from monitor.ebpf_engine import (
     EbpfEngine,
     EbpfUnavailable,
@@ -503,3 +505,183 @@ def test_hypothesis_fuzz_interleaved_noise(noise_prefix, noise_inter, noise_suff
 
     noise_skipped = stats.get("noise_bytes_skipped", 0)
     assert noise_skipped >= 0
+
+
+# --------------------------------------------------------------------------- #
+#  Tests 13-16: Kernel capture_1.bin Fixture & Mapper Defect Verification
+# --------------------------------------------------------------------------- #
+
+_CAPTURE_1_PATH = os.path.join(os.path.dirname(__file__), "..", "capture_1.bin")
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE_1_PATH), reason="capture_1.bin absent")
+def test_capture_1_defect1_relative_unresolved():
+    """
+    DEFECT 1 verification on capture_1.bin:
+    Records with dfd != -100 and relative paths ('11', '5') must not become
+    bare file nodes (file_11, file_5). They must become nodes whose ID and
+    label show they are unresolved, with signature tag 'relative_unresolved'
+    and severity 0.0.
+    """
+    with open(_CAPTURE_1_PATH, "rb") as f:
+        events = decode_stream(f.read())
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph_data = build_cascade_graph(parsed)
+
+    node_ids = {n["data"]["id"] for n in graph_data["nodes"]}
+
+    # Assert no node with id file_11 or file_5
+    assert "file_11" not in node_ids
+    assert "file_5" not in node_ids
+
+    # Assert expected relative_unresolved nodes exist
+    assert "relative_unresolved_fd13_11" in node_ids
+    assert "relative_unresolved_fd11_5" in node_ids
+
+    nodes_by_id = {n["data"]["id"]: n["data"] for n in graph_data["nodes"]}
+    n_11 = nodes_by_id["relative_unresolved_fd13_11"]
+    assert n_11["label"] == "relative to fd 13: 11"
+    assert n_11["severity"] == 0.0
+    assert "relative_unresolved" in n_11["signature_tags"]
+    assert n_11["type"] == "relative_unresolved"
+
+    n_5 = nodes_by_id["relative_unresolved_fd11_5"]
+    assert n_5["label"] == "relative to fd 11: 5"
+    assert n_5["severity"] == 0.0
+    assert "relative_unresolved" in n_5["signature_tags"]
+    assert n_5["type"] == "relative_unresolved"
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE_1_PATH), reason="capture_1.bin absent")
+def test_capture_1_defect2_pre_exec_phase():
+    """
+    DEFECT 2 verification on capture_1.bin:
+    All events of a process identity before its first EXEC get phase="pre_exec".
+    Events at or after first EXEC get phase="post_exec".
+    Records 1 to 13 are pre_exec.
+    Records 14 onward for tgid 155979 are post_exec.
+    File edges carry phase attribute.
+    """
+    with open(_CAPTURE_1_PATH, "rb") as f:
+        events = decode_stream(f.read())
+
+    parsed = map_ebpf_to_parsed_data(events)
+    graph_data = build_cascade_graph(parsed)
+
+    # Records 1 to 13 (indices 0 to 12) are pre_exec
+    for i in range(13):
+        assert parsed["events"][i]["phase"] == "pre_exec", f"Record {i+1} expected pre_exec, got {parsed['events'][i]['phase']}"
+
+    # Records 14 onward for tgid 155979 are post_exec
+    tgid_155979_post = [e for e in parsed["events"][13:] if e["tgid"] == 155979]
+    assert len(tgid_155979_post) > 0
+    for e in tgid_155979_post:
+        assert e["phase"] == "post_exec", f"Expected post_exec for tgid 155979 event {e['type']} seq={e['sequence_id']}, got {e['phase']}"
+
+    # Verify file edges carry phase
+    raw_graph = graph_data["raw_graph"]
+    # Pre-exec file open: /etc/passwd
+    assert raw_graph["155979"]["file_/etc/passwd"]["phase"] == "pre_exec"
+    # Post-exec file open: /dev/null
+    assert raw_graph["155979"]["file_/dev/null"]["phase"] == "post_exec"
+
+    # Verify parsed_data process file_entries carry phase
+    proc_files = parsed["processes"]["155979"]["file_entries"]
+    passwd_entries = [fe for fe in proc_files if fe["raw_path"] == "/etc/passwd"]
+    assert len(passwd_entries) == 1
+    assert passwd_entries[0]["phase"] == "pre_exec"
+    devnull_entries = [fe for fe in proc_files if fe["raw_path"] == "/dev/null"]
+    assert len(devnull_entries) == 1
+    assert devnull_entries[0]["phase"] == "post_exec"
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE_1_PATH), reason="capture_1.bin absent")
+def test_capture_1_defect3_retval_is_attempt():
+    """
+    DEFECT 3 verification on capture_1.bin:
+    Kernel sys_enter openat and connect records must have retval=None and attempt=True.
+    Mapper must stop treating retval == 0 as success, and describe them as attempts.
+    """
+    with open(_CAPTURE_1_PATH, "rb") as f:
+        events = decode_stream(f.read())
+
+    parsed = map_ebpf_to_parsed_data(events)
+
+    openat_events = [e for e in parsed["events"] if e["type"] == "openat"]
+    connect_events = [e for e in parsed["events"] if e["type"] == "connect"]
+
+    for ev in openat_events:
+        assert ev["details"]["retval"] is None
+        assert ev["details"]["attempt"] is True
+
+    for ev in connect_events:
+        assert ev["details"]["retval"] is None
+        assert ev["details"]["attempt"] is True
+
+    # Assert flags describe sensitive path access as an attempt, not completed access
+    assert not any("accessed sensitive path" in flag for flag in parsed["flags"])
+    assert any("attempted access to sensitive path" in flag for flag in parsed["flags"])
+
+
+def test_strace_path_unchanged():
+    """
+    Verify that the strace engine pipeline is completely unaffected by ebpf mapper changes.
+    """
+    from monitor.parser import parse_strace_log
+    sample_strace = """1001 12:00:00.000000 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD) = 1002
+1002 12:00:00.000500 execve("/bin/ls", ["ls"], 0x7ffd) = 0
+1002 12:00:00.001000 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3
+1002 12:00:00.002000 connect(3, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("93.184.216.34")}, 16) = 0
+"""
+    with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+        tf.write(sample_strace)
+        tf.close()
+        tf_name = tf.name
+
+    try:
+        parsed = parse_strace_log(tf_name)
+        graph_data = build_cascade_graph(parsed)
+
+        node_ids = {n["data"]["id"] for n in graph_data["nodes"]}
+        assert "file_/etc/passwd" in node_ids
+        assert "net_93.184.216.34:80" in node_ids
+        assert parsed["processes"]["1002"]["command"] == "ls"
+        assert "/etc/passwd" in parsed["processes"]["1002"]["files"]
+    finally:
+        if os.path.exists(tf_name):
+            os.unlink(tf_name)
+
+
+def test_strace_graph_has_no_phase_key():
+    """
+    Verify that graphs built from strace-style input have NO 'phase' key
+    on any edge (neither in NetworkX raw_graph nor in Cytoscape edges).
+    """
+    from monitor.parser import parse_strace_log
+    sample_strace = """1001 12:00:00.000000 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD) = 1002
+1002 12:00:00.000500 execve("/bin/ls", ["ls"], 0x7ffd) = 0
+1002 12:00:00.001000 openat(AT_FDCWD, "/etc/passwd", O_RDONLY) = 3
+1002 12:00:00.002000 connect(3, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("93.184.216.34")}, 16) = 0
+"""
+    with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+        tf.write(sample_strace)
+        tf.close()
+        tf_name = tf.name
+
+    try:
+        parsed = parse_strace_log(tf_name)
+        graph_data = build_cascade_graph(parsed)
+
+        # Assert no edge in NetworkX has a phase key
+        for u, v, d in graph_data["raw_graph"].edges(data=True):
+            assert "phase" not in d, f"Edge ({u}, {v}) in raw_graph unexpectedly has phase: {d.get('phase')}"
+
+        # Assert no Cytoscape edge has a phase key
+        for e in graph_data["edges"]:
+            assert "phase" not in e["data"], f"Cytoscape edge {e['data']} unexpectedly has phase: {e['data'].get('phase')}"
+    finally:
+        if os.path.exists(tf_name):
+            os.unlink(tf_name)
+
+

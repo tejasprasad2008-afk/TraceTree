@@ -527,6 +527,14 @@ def map_ebpf_to_parsed_data(
         pid_incarnation_map[comp_key] = key
         return key
 
+    # Pass 1: Identify the index of the first EXEC event for each process identity (tgid, start_time_ns)
+    first_exec_indices: Dict[Tuple[int, int], int] = {}
+    for idx, evt in enumerate(decoded_events):
+        if evt.get("event_type") == TRACETREE_EVENT_EXEC:
+            ident = (evt.get("tgid", 0), evt.get("start_time_ns", 0))
+            if ident not in first_exec_indices:
+                first_exec_indices[ident] = idx
+
     first_ts_ns = decoded_events[0]["ts_ns"] if decoded_events else 0
     sequence_id = 0
 
@@ -535,12 +543,22 @@ def map_ebpf_to_parsed_data(
         8443, 1080, 9001, 9030,
     ])
 
-    for evt in decoded_events:
+    for evt_idx, evt in enumerate(decoded_events):
         sequence_id += 1
         tgid = evt["tgid"]
         start_time_ns = evt.get("start_time_ns", 0)
         proc_key = get_proc_key(tgid, start_time_ns)
         pid_str = proc_key
+
+        # Phase attribution: events before the process identity's first EXEC are "pre_exec".
+        # Events at or after first EXEC are "post_exec". Process identities with no EXEC get "unknown".
+        ident = (tgid, start_time_ns)
+        if ident not in first_exec_indices:
+            phase = "unknown"
+        elif evt_idx < first_exec_indices[ident]:
+            phase = "pre_exec"
+        else:
+            phase = "post_exec"
 
         ts_ns = evt.get("ts_ns", 0)
         relative_ms = ((ts_ns - first_ts_ns) / 1_000_000.0) if first_ts_ns > 0 else 0.0
@@ -554,6 +572,7 @@ def map_ebpf_to_parsed_data(
                 "children": [],
                 "network": [],
                 "files": [],
+                "file_entries": [],
                 "syscall_counts": {},
             }
         proc = processes[pid_str]
@@ -570,6 +589,7 @@ def map_ebpf_to_parsed_data(
             "tid": evt.get("tid", 0),
             "start_time_ns": start_time_ns,
             "cpu": evt.get("cpu", 0),
+            "phase": phase,
         }
 
         if evt_type == TRACETREE_EVENT_EXEC:
@@ -585,19 +605,42 @@ def map_ebpf_to_parsed_data(
             })
 
         elif evt_type == TRACETREE_EVENT_OPENAT:
-            target = evt.get("path", "")
+            raw_path = evt.get("path", "")
+            dfd = evt.get("dfd", -100)
+            is_unresolved = (dfd != -100 and not raw_path.startswith("/"))
+            if is_unresolved:
+                target = f"relative to fd {dfd}: {raw_path}"
+                sensitive = False
+                severity = 0.0
+            else:
+                target = raw_path
+                sensitive = is_sensitive_path(target)
+                if sensitive:
+                    severity = 8.0
+                    suspicious_flags.append(
+                        f"Process {pid_str} attempted access to sensitive path: {target}"
+                    )
+
             if target and target not in proc["files"]:
                 proc["files"].append(target)
-            sensitive = is_sensitive_path(target)
-            if sensitive:
-                severity = 8.0
-                suspicious_flags.append(f"Process {pid_str} accessed sensitive path: {target}")
+            proc.setdefault("file_entries", []).append({
+                "path": target,
+                "raw_path": raw_path,
+                "dfd": dfd,
+                "phase": phase,
+                "relative_unresolved": is_unresolved,
+            })
             details.update({
                 "sensitive": sensitive,
-                "dfd": evt.get("dfd", 0),
+                "dfd": dfd,
+                "raw_path": raw_path,
+                "relative_unresolved": is_unresolved,
                 "flags": evt.get("flags_raw", 0),
                 "mode": evt.get("mode", 0),
-                "retval": evt.get("retval", 0),
+                # Kernel openat handler traces at sys_enter where retval is 0 and carries no result;
+                # mark as attempt rather than treating retval == 0 as successful open.
+                "retval": None,
+                "attempt": True,
             })
 
         elif evt_type == TRACETREE_EVENT_CONNECT:
@@ -623,7 +666,9 @@ def map_ebpf_to_parsed_data(
                 category = "cloud_metadata"
                 risk_score = 10.0
                 severity = 10.0
-                suspicious_flags.append(f"Cloud metadata service access detected in PID {pid_str}: {target}")
+                suspicious_flags.append(
+                    f"Cloud metadata service access detected (attempt) in PID {pid_str}: {target}"
+                )
             elif addr_class == TRACETREE_ADDR_LOOPBACK:
                 category = "loopback"
             elif addr_class == TRACETREE_ADDR_PRIVATE:
@@ -636,7 +681,9 @@ def map_ebpf_to_parsed_data(
                 if port in SUSPICIOUS_PORTS:
                     risk_score = 9.0
                     severity = 9.0
-                    suspicious_flags.append(f"Process {pid_str} connected to suspicious port: {port}")
+                    suspicious_flags.append(
+                        f"Process {pid_str} attempted connection to suspicious port: {port}"
+                    )
             elif addr_class == TRACETREE_ADDR_UNIX:
                 category = "unix"
 
@@ -649,7 +696,10 @@ def map_ebpf_to_parsed_data(
                 "addr_class_name": ADDR_CLASS_NAMES.get(addr_class, "unknown"),
                 "is_cloud_metadata": is_metadata,
                 "sockfd": evt.get("sockfd", 0),
-                "retval": evt.get("retval", 0),
+                # Kernel connect handler traces at sys_enter where retval is 0 and carries no result;
+                # mark as attempt rather than treating retval == 0 as established connection.
+                "retval": None,
+                "attempt": True,
             })
 
         elif evt_type == TRACETREE_EVENT_FORK:
@@ -753,6 +803,7 @@ def map_ebpf_to_parsed_data(
             "addr_class": evt.get("addr_class") if evt_type == TRACETREE_EVENT_CONNECT else None,
             "addr_class_name": ADDR_CLASS_NAMES.get(evt.get("addr_class")) if evt_type == TRACETREE_EVENT_CONNECT else None,
             "is_cloud_metadata": is_metadata if evt_type == TRACETREE_EVENT_CONNECT else False,
+            "phase": phase,
         }
         syscalls_executed.append(out_event)
 
