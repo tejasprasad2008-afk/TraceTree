@@ -500,6 +500,7 @@ def analyze(
     dry_run: bool = typer.Option(False, "--dry-run", help="Dry-run mode to print raw LLM prompts/responses"),
     controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
     engine: str = typer.Option("strace", "--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)"),
+    loader_path: str = typer.Option("tracetree-loader", "--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)"),
 ):
     """Run a behavioral cascade analysis on a suspicious target."""
     if engine not in ("strace", "ebpf"):
@@ -509,7 +510,7 @@ def analyze(
     if engine == "ebpf":
         from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
         try:
-            check_ebpf_prerequisites()
+            check_ebpf_prerequisites(loader_path=loader_path)
         except EbpfUnavailable as e:
             console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
             raise typer.Exit(1)
@@ -596,7 +597,7 @@ def analyze(
             console=console,
             transient=False,
         ) as progress:
-            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network, engine=engine)
+            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network, engine=engine, loader_path=loader_path)
             verdict = confidence
             risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
             ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None

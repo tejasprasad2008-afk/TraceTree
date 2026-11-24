@@ -56,6 +56,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Union
 
@@ -104,6 +105,48 @@ class EbpfUnavailable(RuntimeError):
 class EbpfLoaderError(RuntimeError):
     """Raised when the eBPF loader subprocess fails or terminates unexpectedly."""
     pass
+
+
+class BoundedStderrBuffer:
+    """Bounded stderr buffer preserving first 64 KB and last 64 KB to prevent OOM/deadlocks."""
+
+    def __init__(self, head_limit: int = 65536, tail_limit: int = 65536) -> None:
+        self.head_limit = head_limit
+        self.tail_limit = tail_limit
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total_bytes = 0
+        self._lock = threading.Lock()
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        with self._lock:
+            self.total_bytes += len(data)
+            if len(self.head) < self.head_limit:
+                needed = self.head_limit - len(self.head)
+                self.head.extend(data[:needed])
+            self.tail.extend(data)
+            if len(self.tail) > self.tail_limit:
+                del self.tail[:-self.tail_limit]
+
+    def getvalue_str(self) -> str:
+        with self._lock:
+            if self.total_bytes <= len(self.head):
+                return self.head.decode("utf-8", errors="replace")
+            omitted = self.total_bytes - len(self.head) - len(self.tail)
+            if omitted > 0:
+                return (
+                    f"{self.head.decode('utf-8', errors='replace')}\n"
+                    f"... [{omitted} bytes omitted] ...\n"
+                    f"{self.tail.decode('utf-8', errors='replace')}"
+                )
+            overlap = len(self.head) + len(self.tail) - self.total_bytes
+            if overlap > 0:
+                combined = bytes(self.head) + bytes(self.tail[overlap:])
+            else:
+                combined = bytes(self.head) + bytes(self.tail)
+            return combined.decode("utf-8", errors="replace")
 
 
 class DecodedStream(list):
@@ -325,6 +368,7 @@ class EbpfEngine:
         timeout: Optional[float] = None,
         check_platform: bool = True,
         max_buffer_size: int = DEFAULT_MAX_BUFFER_SIZE,
+        attach_timeout: float = 15.0,
     ) -> None:
         if not isinstance(cgroup_id, int) or cgroup_id < 0:
             raise ValueError(
@@ -335,6 +379,7 @@ class EbpfEngine:
         self.timeout: Optional[float] = timeout
         self.check_platform: bool = check_platform
         self.max_buffer_size: int = max_buffer_size
+        self.attach_timeout: float = attach_timeout
 
         if check_platform:
             check_ebpf_availability(
@@ -345,6 +390,9 @@ class EbpfEngine:
         self.proc: Optional[subprocess.Popen] = None
         self.raw_events: List[Dict[str, Any]] = []
         self.parsed_data: Optional[Dict[str, Any]] = None
+        self._stderr_buffer = BoundedStderrBuffer()
+        self._attached_event = threading.Event()
+        self._stderr_thread: Optional[threading.Thread] = None
         self.stats: Dict[str, Any] = {
             "events_decoded": 0,
             "resync_count": 0,
@@ -360,8 +408,41 @@ class EbpfEngine:
             "errors": [],
         }
 
-    def start(self) -> None:
-        """Start the kernel loader subprocess with target cgroup id."""
+    def _drain_stderr(self) -> None:
+        """Background worker continuously reading stderr into bounded buffer and detecting attach line."""
+        if self.proc is None or self.proc.stderr is None:
+            return
+
+        line_buf = ""
+        while True:
+            try:
+                chunk = self.proc.stderr.read(4096)
+            except Exception:
+                break
+            if not chunk:
+                break
+
+            self._stderr_buffer.write(chunk)
+            if not self._attached_event.is_set():
+                decoded = chunk.decode("utf-8", errors="replace")
+                line_buf += decoded
+                if "\n" in line_buf or "Streaming events to stdout" in line_buf:
+                    lines = line_buf.split("\n")
+                    line_buf = lines[-1]
+                    for l in lines[:-1]:
+                        if "[loader] Attached and monitoring cgroup" in l:
+                            self._attached_event.set()
+                            break
+
+        if not self._attached_event.is_set():
+            if "[loader] Attached and monitoring cgroup" in line_buf:
+                self._attached_event.set()
+
+    def start(self, attach_timeout: Optional[float] = None) -> None:
+        """
+        Start the kernel loader subprocess and wait until the attach confirmation
+        line appears on stderr before returning success.
+        """
         if self.proc is not None:
             raise RuntimeError("Loader process is already running.")
 
@@ -385,6 +466,55 @@ class EbpfEngine:
         except Exception as err:
             raise EbpfLoaderError(f"Failed to spawn loader process: {err}") from err
 
+        # Start continuous stderr drain thread
+        self._attached_event.clear()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+        effective_attach_timeout = (
+            attach_timeout if attach_timeout is not None else self.attach_timeout
+        )
+        deadline = time.monotonic() + effective_attach_timeout
+        attached = False
+
+        while time.monotonic() < deadline:
+            if self._attached_event.wait(timeout=0.05):
+                attached = True
+                break
+            if self.proc.poll() is not None:
+                break
+
+        if not attached:
+            was_alive = (self.proc.poll() is None)
+            timed_out = was_alive or (time.monotonic() >= deadline)
+            if was_alive:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=2.0)
+
+            captured_stderr = self._stderr_buffer.getvalue_str()
+            self.stats["loader_stderr"] = captured_stderr
+            exit_code = self.proc.poll()
+            self.stats["loader_exit_code"] = exit_code
+
+            if timed_out:
+                raise EbpfLoaderError(
+                    f"eBPF loader timed out after {effective_attach_timeout}s waiting for attach confirmation. "
+                    f"Loader stderr: {captured_stderr.strip()}"
+                )
+            else:
+                raise EbpfLoaderError(
+                    f"eBPF loader exited prematurely with code {exit_code} before attaching. "
+                    f"Loader stderr: {captured_stderr.strip()}"
+                )
+
     def read_stream(self, timeout: Optional[float] = None) -> DecodedStream:
         """Read binary chunks from loader stdout until EOF or timeout."""
         if self.proc is None or self.proc.stdout is None:
@@ -393,7 +523,14 @@ class EbpfEngine:
         effective_timeout = timeout if timeout is not None else self.timeout
         chunks: List[bytes] = []
 
-        if effective_timeout is None:
+        has_fileno = hasattr(self.proc.stdout, "fileno")
+        try:
+            if has_fileno:
+                self.proc.stdout.fileno()
+        except Exception:
+            has_fileno = False
+
+        if effective_timeout is None or not has_fileno:
             while True:
                 chunk = self.proc.stdout.read(4096)
                 if not chunk:
@@ -478,16 +615,11 @@ class EbpfEngine:
 
         self.stats["loader_exit_code"] = exit_code
 
-        if self.proc.stderr:
-            try:
-                err_output = self.proc.stderr.read()
-                if err_output:
-                    self.stats["loader_stderr"] = err_output.decode(
-                        "utf-8", errors="replace"
-                    )
-            except Exception:
-                pass
+        # Wait for stderr thread to finish reading EOF
+        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=2.0)
 
+        self.stats["loader_stderr"] = self._stderr_buffer.getvalue_str()
         return exit_code
 
     def get_parsed_data(self) -> Dict[str, Any]:

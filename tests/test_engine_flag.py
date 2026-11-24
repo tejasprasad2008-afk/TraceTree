@@ -16,6 +16,7 @@ from sandbox.sandbox import (
     find_container_cgroup_id,
     run_sandbox,
     EbpfUnavailable,
+    EbpfLoaderError,
     _strip_strace_commands,
 )
 
@@ -418,3 +419,371 @@ def test_run_sandbox_strace_unaltered_behavior():
         res = run_sandbox("test_pkg", target_type="pip", engine="strace")
         assert isinstance(res, str)
         assert res.endswith("_strace.log")
+
+
+# =========================================================================== #
+#  6. eBPF Start Gate, Loader Stderr & Bounded Buffer Tests (MOCKED)
+# =========================================================================== #
+
+
+import io
+import queue
+import threading
+import time
+
+
+class _MockPipeReader(io.RawIOBase):
+    """Thread-safe pipe reader to simulate loader stderr stream."""
+
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._closed = threading.Event()
+
+    def write_chunk(self, data: bytes):
+        self._queue.put(data)
+
+    def close(self):
+        self._closed.set()
+        self._queue.put(b"")
+        super().close()
+
+    def read(self, size=-1):
+        while not self._closed.is_set():
+            try:
+                chunk = self._queue.get(timeout=0.05)
+                return chunk
+            except queue.Empty:
+                continue
+        try:
+            return self._queue.get_nowait()
+        except queue.Empty:
+            return b""
+
+
+def test_cli_analyze_accepts_loader_path_option(runner):
+    """
+    MOCKED: Verify analyze CLI command exposes --loader-path option and
+    forwards it to check_ebpf_prerequisites and perform_analysis.
+    Proves nothing about a real kernel loader.
+    """
+    result = runner.invoke(app, ["analyze", "--help"])
+    assert result.exit_code == 0
+    assert "--loader-path" in result.stdout
+    assert "tracetree-loader" in result.stdout
+
+    with patch("cli.check_docker_preflight"), \
+         patch("sandbox.sandbox.check_ebpf_prerequisites") as mock_check, \
+         patch("cli.perform_analysis") as mock_perform, \
+         patch("cli.determine_target_type", return_value="pip"):
+        mock_perform.return_value = (False, 0.0, {"nodes": []}, {"events": []}, [], [], [], {}, "/tmp/fake_ebpf.json")
+        res = runner.invoke(app, [
+            "analyze", "requests",
+            "--engine=ebpf",
+            "--loader-path=/custom/path/tracetree-loader",
+        ])
+        assert res.exit_code == 0
+        mock_check.assert_called_with(loader_path="/custom/path/tracetree-loader")
+        _, kwargs = mock_perform.call_args
+        assert kwargs.get("engine") == "ebpf"
+        assert kwargs.get("loader_path") == "/custom/path/tracetree-loader"
+
+
+def test_ebpf_gate_file_not_created_before_attach_line():
+    """
+    MOCKED: Verifies that during run_sandbox() the container start gate file
+    is NOT created before the loader outputs the attach confirmation line.
+    Proves nothing about a real kernel loader.
+    """
+    mock_docker_client = MagicMock()
+    mock_container = MagicMock()
+    mock_container.id = "c_attach_gate"
+    mock_container.status = "exited"
+    mock_container.attrs = {"Id": "c_attach_gate", "State": {"ExitCode": 0, "Pid": 1234}}
+    mock_docker_client.containers.run.return_value = mock_container
+
+    touches = []
+    attach_line_emitted = threading.Event()
+    gate_state_before_attach = []
+
+    pipe_reader = _MockPipeReader()
+
+    class MockLoaderProc:
+        def __init__(self, *args, **kwargs):
+            self.stdout = io.BytesIO()
+            self.stderr = pipe_reader
+            self.returncode = 0
+            self._poll = None
+
+        def poll(self):
+            return self._poll
+
+        def terminate(self):
+            self._poll = 0
+            pipe_reader.close()
+
+        def kill(self):
+            self._poll = 0
+            pipe_reader.close()
+
+        def wait(self, timeout=None):
+            return 0
+
+    def monitored_touch(*args, **kwargs):
+        touches.append(True)
+        gate_state_before_attach.append(attach_line_emitted.is_set())
+
+    def emitter():
+        time.sleep(0.15)
+        attach_line_emitted.set()
+        pipe_reader.write_chunk(b"[loader] Attached and monitoring cgroup 99999. Streaming events to stdout...\n")
+
+    thread = threading.Thread(target=emitter, daemon=True)
+    thread.start()
+
+    with patch("docker.from_env", return_value=mock_docker_client), \
+         patch("sandbox.sandbox.check_ebpf_prerequisites"), \
+         patch("sandbox.sandbox.find_container_cgroup_id", return_value=99999), \
+         patch("subprocess.Popen", return_value=MockLoaderProc()), \
+         patch("pathlib.Path.touch", side_effect=monitored_touch):
+
+        log_path, parsed = run_sandbox(
+            "dummy_pkg",
+            target_type="pip",
+            engine="ebpf",
+            loader_path="fake-loader",
+        )
+
+        assert len(touches) == 1
+        assert gate_state_before_attach == [True]
+        mock_container.remove.assert_called_with(force=True)
+
+
+def test_ebpf_start_timeout_never_creates_gate():
+    """
+    MOCKED: Verifies that if the loader times out waiting for attach confirmation,
+    EbpfLoaderError is raised, the loader is killed, and the gate file is NEVER created.
+    Proves nothing about a real kernel loader.
+    """
+    mock_docker_client = MagicMock()
+    mock_container = MagicMock()
+    mock_container.id = "c_timeout_gate"
+    mock_container.status = "running"
+    mock_container.attrs = {"Id": "c_timeout_gate", "State": {"ExitCode": 0, "Pid": 1234}}
+    mock_docker_client.containers.run.return_value = mock_container
+
+    touches = []
+    pipe_reader = _MockPipeReader()
+
+    class MockHangingProc:
+        def __init__(self, *args, **kwargs):
+            self.stdout = io.BytesIO()
+            self.stderr = pipe_reader
+            self.returncode = 0
+            self._poll = None
+            self.terminated = False
+
+        def poll(self):
+            return self._poll
+
+        def terminate(self):
+            self.terminated = True
+            self._poll = -15
+            pipe_reader.close()
+
+        def kill(self):
+            self._poll = -9
+            pipe_reader.close()
+
+        def wait(self, timeout=None):
+            return self._poll or 0
+
+    hanging_proc = MockHangingProc()
+
+    def monitored_touch(path_obj, *args, **kwargs):
+        if "start" in path_obj.name:
+            touches.append(str(path_obj))
+        return path_obj
+
+    pipe_reader.write_chunk(b"Initializing BPF maps...\nLoading BPF program...\n")
+
+    with patch("docker.from_env", return_value=mock_docker_client), \
+         patch("sandbox.sandbox.check_ebpf_prerequisites"), \
+         patch("sandbox.sandbox.find_container_cgroup_id", return_value=99999), \
+         patch("subprocess.Popen", return_value=hanging_proc), \
+         patch("pathlib.Path.touch", side_effect=monitored_touch):
+
+        from sandbox.sandbox import EbpfEngine
+        orig_init = EbpfEngine.__init__
+
+        def fast_timeout_init(self, *args, **kwargs):
+            kwargs["attach_timeout"] = 0.2
+            orig_init(self, *args, **kwargs)
+
+        with patch.object(EbpfEngine, "__init__", fast_timeout_init):
+            with pytest.raises(EbpfLoaderError) as exc_info:
+                run_sandbox(
+                    "dummy_pkg",
+                    target_type="pip",
+                    engine="ebpf",
+                    loader_path="fake-loader",
+                )
+
+            assert "timed out" in str(exc_info.value)
+            assert "Initializing BPF maps" in str(exc_info.value)
+            assert len(touches) == 0
+            assert hanging_proc.terminated is True
+            mock_container.remove.assert_called_with(force=True)
+
+
+def test_ebpf_loader_early_exit_before_attach():
+    """
+    MOCKED: Verifies that if the loader exits prematurely before emitting the attach line,
+    EbpfLoaderError is raised with captured stderr and exit code, and gate file is never created.
+    Proves nothing about a real kernel loader.
+    """
+    mock_docker_client = MagicMock()
+    mock_container = MagicMock()
+    mock_container.id = "c_early_exit"
+    mock_container.status = "running"
+    mock_container.attrs = {"Id": "c_early_exit", "State": {"ExitCode": 0, "Pid": 1234}}
+    mock_docker_client.containers.run.return_value = mock_container
+
+    touches = []
+    pipe_reader = _MockPipeReader()
+
+    class MockEarlyExitProc:
+        def __init__(self, *args, **kwargs):
+            self.stdout = io.BytesIO()
+            self.stderr = pipe_reader
+            self.returncode = 1
+            self.terminated = False
+
+        def poll(self):
+            return 1
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 1
+
+    pipe_reader.write_chunk(b"Error: Failed to attach BPF program: Operation not permitted\n")
+    pipe_reader.close()
+
+    def monitored_touch(path_obj, *args, **kwargs):
+        if "start" in path_obj.name:
+            touches.append(str(path_obj))
+        return path_obj
+
+    with patch("docker.from_env", return_value=mock_docker_client), \
+         patch("sandbox.sandbox.check_ebpf_prerequisites"), \
+         patch("sandbox.sandbox.find_container_cgroup_id", return_value=99999), \
+         patch("subprocess.Popen", return_value=MockEarlyExitProc()), \
+         patch("pathlib.Path.touch", side_effect=monitored_touch):
+
+        with pytest.raises(EbpfLoaderError) as exc_info:
+            run_sandbox(
+                "dummy_pkg",
+                target_type="pip",
+                engine="ebpf",
+                loader_path="fake-loader",
+            )
+
+        err_msg = str(exc_info.value)
+        assert "exited prematurely with code 1" in err_msg
+        assert "Operation not permitted" in err_msg
+        assert len(touches) == 0
+        mock_container.remove.assert_called_with(force=True)
+
+
+def test_ebpf_stderr_flood_no_deadlock():
+    """
+    MOCKED: Verifies background stderr drain thread continuously drains stderr
+    without pipe deadlock when loader floods >64 KB (200 KB) of stderr, and
+    stats['loader_stderr'] keeps bounded head and tail.
+    Proves nothing about a real kernel loader.
+    """
+    from monitor.ebpf_engine import EbpfEngine
+
+    pipe_reader = _MockPipeReader()
+
+    class MockFloodProc:
+        def __init__(self):
+            self.stdout = io.BytesIO()
+            self.stderr = pipe_reader
+            self.returncode = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    proc = MockFloodProc()
+
+    pipe_reader.write_chunk(b"[loader] Attached and monitoring cgroup 123. Streaming events to stdout...\n")
+
+    with patch("subprocess.Popen", return_value=proc):
+        engine = EbpfEngine(cgroup_id=123, check_platform=False)
+        engine.start(attach_timeout=2.0)
+
+        # Flood 200 KB of stderr data (50 chunks * 4096 bytes)
+        flood_chunk = b"E" * 4096
+        for i in range(50):
+            pipe_reader.write_chunk(flood_chunk)
+
+        pipe_reader.close()
+
+        t0 = time.monotonic()
+        exit_code = engine.stop(timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 1.0, f"stop() deadlocked or took too long: {elapsed}s"
+        captured = engine.stats["loader_stderr"]
+        assert len(captured) > 0
+        assert "bytes omitted" in captured
+        assert captured.startswith("[loader] Attached")
+
+
+def test_container_early_exit_before_cgroup_resolution():
+    """
+    MOCKED: Verifies that if the container exits before find_container_cgroup_id()
+    can locate its cgroup v2 directory, run_sandbox() returns a clean failure result
+    instead of raising a bare RuntimeError, and writes the error JSON log.
+    Proves nothing about a real kernel loader.
+    """
+    mock_docker_client = MagicMock()
+    mock_container = MagicMock()
+    mock_container.id = "c_exited_early"
+    mock_container.status = "exited"
+    mock_container.attrs = {"Id": "c_exited_early", "State": {"ExitCode": 137, "Status": "exited"}}
+    mock_docker_client.containers.run.return_value = mock_container
+
+    with patch("docker.from_env", return_value=mock_docker_client), \
+         patch("sandbox.sandbox.check_ebpf_prerequisites"), \
+         patch("sandbox.sandbox.find_container_cgroup_id", side_effect=RuntimeError("Could not locate cgroup v2 directory")):
+
+        res = run_sandbox(
+            "dummy_pkg",
+            target_type="pip",
+            engine="ebpf",
+            loader_path="fake-loader",
+        )
+
+        assert isinstance(res, tuple)
+        log_path, error_data = res
+        assert Path(log_path).exists()
+        assert "_ebpf.json" in str(log_path)
+        assert error_data["stats"]["container_exit_code"] == 137
+        assert any("Container exited before cgroup v2 directory" in e for e in error_data["stats"]["errors"])
+        mock_container.remove.assert_called_with(force=True)
+

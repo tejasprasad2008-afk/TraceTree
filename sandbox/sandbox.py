@@ -21,115 +21,13 @@ try:
 except ImportError:
     docker = None
 
-try:
-    from monitor.ebpf_engine import (
-        EbpfEngine,
-        check_ebpf_availability,
-        EbpfUnavailable,
-        EbpfLoaderError,
-    )
-except ImportError:
-    class EbpfUnavailable(RuntimeError):
-        """Raised when eBPF monitoring is unavailable (e.g. non-Linux, or loader missing)."""
-        pass
-
-    class EbpfLoaderError(RuntimeError):
-        """Raised when the eBPF loader subprocess fails or terminates unexpectedly."""
-        pass
-
-    def check_ebpf_availability(
-        loader_path: str = "tracetree-loader",
-        enforce_platform: bool = True,
-    ) -> None:
-        if enforce_platform and sys.platform != "linux":
-            raise EbpfUnavailable(
-                f"eBPF engine is only supported on Linux (running on {sys.platform}). "
-                "Suggest using --engine=strace."
-            )
-        resolved = shutil.which(loader_path) or (
-            os.path.isfile(loader_path) and os.access(loader_path, os.X_OK)
-        )
-        if not resolved:
-            raise EbpfUnavailable(
-                f"eBPF loader '{loader_path}' not found or not executable. "
-                "Suggest using --engine=strace."
-            )
-
-    class EbpfEngine:  # type: ignore
-        def __init__(
-            self,
-            cgroup_id: int,
-            loader_path: str = "tracetree-loader",
-            timeout: Optional[float] = None,
-            check_platform: bool = True,
-        ) -> None:
-            if not isinstance(cgroup_id, int) or cgroup_id < 0:
-                raise ValueError(
-                    f"cgroup_id must be a non-negative integer, got {cgroup_id}"
-                )
-            self.cgroup_id: int = cgroup_id
-            self.loader_path: str = loader_path
-            self.timeout: Optional[float] = timeout
-            self.check_platform: bool = check_platform
-            if check_platform:
-                check_ebpf_availability(loader_path=self.loader_path, enforce_platform=True)
-            self.proc = None
-            self.raw_events = []
-            self.parsed_data = None
-            self.stats = {
-                "events_decoded": 0,
-                "resync_count": 0,
-                "corrupt_records_count": 0,
-                "bad_version_count": 0,
-                "bad_size_count": 0,
-                "unconsumed_bytes": 0,
-                "loader_exit_code": None,
-                "loader_stderr": "",
-                "timed_out": False,
-                "errors": [],
-            }
-
-        def start(self) -> None:
-            cmd = [self.loader_path, "--cgroup-id", str(self.cgroup_id)]
-            try:
-                self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            except FileNotFoundError as err:
-                raise EbpfUnavailable(
-                    f"Failed to start loader '{self.loader_path}': file not found. "
-                    "Suggest using --engine=strace."
-                ) from err
-            except PermissionError as err:
-                raise EbpfUnavailable(
-                    f"Failed to start loader '{self.loader_path}': permission denied. "
-                    "Suggest using --engine=strace."
-                ) from err
-            except Exception as err:
-                raise EbpfLoaderError(f"Failed to spawn loader process: {err}") from err
-
-        def read_stream(self, timeout: Optional[float] = None):
-            return []
-
-        def stop(self, timeout: float = 3.0) -> int:
-            if self.proc is None:
-                return self.stats.get("loader_exit_code") or 0
-            if self.proc.poll() is None:
-                try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=timeout)
-                except Exception:
-                    self.proc.kill()
-            return self.proc.poll() or 0
-
-        def get_parsed_data(self) -> dict:
-            return {"events": [], "flags": [], "stats": self.stats}
-
-        def run(self, timeout: Optional[float] = None) -> dict:
-            self.start()
-            try:
-                self.read_stream(timeout=timeout)
-            finally:
-                self.stop()
-            return self.get_parsed_data()
+from monitor.ebpf_engine import (
+    BoundedStderrBuffer,
+    EbpfEngine,
+    EbpfLoaderError,
+    EbpfUnavailable,
+    check_ebpf_availability,
+)
 
 
 def check_ebpf_prerequisites(loader_path: str = "tracetree-loader") -> None:
@@ -885,7 +783,42 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
 
         if engine == "ebpf":
             # 1. Resolve container's cgroup v2 id
-            cgroup_id = find_container_cgroup_id(container, client)
+            try:
+                cgroup_id = find_container_cgroup_id(container, client)
+            except RuntimeError as err:
+                try:
+                    container.reload()
+                except Exception:
+                    pass
+                if (
+                    getattr(container, "status", None) == "exited"
+                    or container.attrs.get("State", {}).get("Status") == "exited"
+                    or container.attrs.get("State", {}).get("ExitCode", 0) != 0
+                ):
+                    exit_code = container.attrs.get("State", {}).get("ExitCode", -1)
+                    console.print(
+                        f"\n[bold red]Container Exit Error:[/] Container exited before cgroup v2 directory could be resolved (exit code {exit_code})."
+                    )
+                    log_dir = Path.cwd() / "logs"
+                    log_dir.mkdir(exist_ok=True)
+                    log_file_name = Path(target).name
+                    ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
+                    error_data = {
+                        "events": [],
+                        "flags": [],
+                        "stats": {
+                            "events_decoded": 0,
+                            "errors": [
+                                f"Container exited before cgroup v2 directory could be resolved (exit code {exit_code})."
+                            ],
+                            "container_exit_code": exit_code,
+                        },
+                    }
+                    with open(ebpf_log_path, "w", encoding="utf-8") as f:
+                        json.dump(error_data, f, indent=2, default=str)
+                    return str(ebpf_log_path), error_data
+                raise err
+
             # 2. Start eBPF loader attached to this cgroup BEFORE workload executes
             ebpf_eng = EbpfEngine(
                 cgroup_id=cgroup_id,
