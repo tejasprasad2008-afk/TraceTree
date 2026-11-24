@@ -66,6 +66,29 @@ struct {
 } drop_stats SEC(".maps");
 
 /*
+ * Scratch buffer for assembling argv in sys_enter_execve without stack overflow or
+ * verifier path explosion. Sized >= 2 * TRACETREE_ARGV_MAX (1024 bytes).
+ *
+ * PREEMPTION RISK:
+ * Per-CPU scratch buffers are shared across all probe executions on the same CPU.
+ * If another probe (such as an NMI, a kprobe, or a nested tracepoint triggered
+ * within the execution path) preempts this probe on the same CPU while argv_scratch_map
+ * is in use, re-entrancy will cause concurrent access to this scratch buffer.
+ * The preempting probe could overwrite or corrupt the scratch data of the preempted
+ * probe, leading to corrupted argv strings in the generated event.
+ */
+struct argv_scratch {
+    char data[1024];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct argv_scratch);
+} argv_scratch_map SEC(".maps");
+
+/*
  * Per-process metadata keyed by TGID, verified by start_time_ns (composite identity).
  */
 struct process_info {
@@ -335,43 +358,88 @@ int tracepoint_sys_enter_execve(struct trace_event_raw_sys_enter *ctx)
         }
     }
 
-    /* Read arguments boundedly */
+    /* Read arguments boundedly using per-CPU scratch map */
     const char *const *argv_ptr = (const char *const *)ctx->args[1];
     if (argv_ptr) {
-        __u16 cur_len = 0;
-        #pragma unroll
-        for (int i = 0; i < 16; i++) {
-            const char *arg = NULL;
-            if (bpf_probe_read_user(&arg, sizeof(arg), &argv_ptr[i]) < 0 || !arg)
-                break;
-            if (cur_len >= TRACETREE_ARGV_MAX - 1) {
-                evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
-                break;
-            }
-            if (cur_len > 0) {
-                evt->argv[cur_len++] = ' ';
-            }
-            if (cur_len >= TRACETREE_ARGV_MAX - 1) {
-                evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
-                break;
-            }
-            long n = bpf_probe_read_user_str(&evt->argv[cur_len],
-                                            TRACETREE_ARGV_MAX - cur_len,
-                                            arg);
-            if (n > 0) {
-                if (n >= TRACETREE_ARGV_MAX - cur_len) {
+        const __u32 zero = 0;
+        struct argv_scratch *scratch = bpf_map_lookup_elem(&argv_scratch_map, &zero);
+        if (scratch) {
+            __builtin_memset(scratch->data, 0, TRACETREE_ARGV_MAX);
+            __u32 cur_len = 0;
+            int num_read = 0;
+
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const char *arg = NULL;
+                if (bpf_probe_read_user(&arg, sizeof(arg), &argv_ptr[i]) < 0 || !arg)
+                    break;
+
+                /*
+                 * Arguments are space-joined.
+                 * Note: arguments that themselves contain spaces are ambiguous when reconstructed.
+                 */
+                if (cur_len > 0) {
+                    if (cur_len >= TRACETREE_ARGV_MAX - 1) {
+                        evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
+                        break;
+                    }
+                    asm volatile("" : "+r"(cur_len));
+                    __u32 space_idx = cur_len & (TRACETREE_ARGV_MAX - 1);
+                    scratch->data[space_idx] = ' ';
+                    cur_len++;
+                }
+
+                /*
+                 * Read argument directly into scratch + masked offset with ONE constant-size read.
+                 * The index mask (& (TRACETREE_ARGV_MAX - 1)) bounds the offset to [0, 511].
+                 * Reading a constant size TRACETREE_ARGV_MAX (512) guarantees maximum access offset
+                 * is 511 + 512 = 1023 < 1024 (scratch buffer size), proving safety to the verifier.
+                 */
+                asm volatile("" : "+r"(cur_len));
+                __u32 read_off = cur_len & (TRACETREE_ARGV_MAX - 1);
+                long n = bpf_probe_read_user_str(&scratch->data[read_off],
+                                                 TRACETREE_ARGV_MAX,
+                                                 arg);
+                if (n <= 0)
+                    break;
+
+                if (n >= TRACETREE_ARGV_MAX)
+                    evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
+
+                /* Advance cur_len by n - 1 using a clamped scalar */
+                __u32 arg_len = (__u32)(n - 1);
+                if (arg_len > TRACETREE_ARGV_MAX - 1)
+                    arg_len = TRACETREE_ARGV_MAX - 1;
+
+                cur_len += arg_len;
+                if (cur_len >= TRACETREE_ARGV_MAX - 1) {
                     evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
                     cur_len = TRACETREE_ARGV_MAX - 1;
-                    evt->argv[TRACETREE_ARGV_MAX - 1] = '\0';
+                    num_read++;
                     break;
-                } else {
-                    cur_len += (__u16)(n - 1);
                 }
-            } else {
-                break;
+
+                cur_len &= (TRACETREE_ARGV_MAX - 1);
+                asm volatile("" : "+r"(cur_len));
+                num_read++;
             }
+
+            /* Check if a 9th argument exists beyond the 8 captured */
+            if (num_read == 8) {
+                const char *arg8 = NULL;
+                if (bpf_probe_read_user(&arg8, sizeof(arg8), &argv_ptr[8]) == 0 && arg8) {
+                    evt->header.flags |= TRACETREE_FLAG_TRUNCATED;
+                }
+            }
+
+            /* Ensure NUL termination in scratch buffer */
+            scratch->data[TRACETREE_ARGV_MAX - 1] = '\0';
+
+            /* Copy assembled argv from scratch to ringbuf event with ONE constant-size memcpy */
+            __builtin_memcpy(evt->argv, scratch->data, TRACETREE_ARGV_MAX);
+            evt->argv[TRACETREE_ARGV_MAX - 1] = '\0';
+            evt->argv_len = (__u16)cur_len;
         }
-        evt->argv_len = cur_len;
     }
 
     bpf_ringbuf_submit(evt, 0);
