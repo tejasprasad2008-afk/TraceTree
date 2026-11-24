@@ -51,15 +51,20 @@ def build_cascade_graph(
     for pid, proc in processes.items():
         node_type = proc.get("type", "process")
         label = proc.get("command", f"PID:{pid}")
-        G.add_node(pid, label=label, type=node_type, severity=0.0, signature_tags=[])
+        node_severity = proc.get("severity", 0.0)
+        proc_tags = sorted(set(proc.get("signature_tags", [])))
+        G.add_node(pid, label=label, type=node_type, severity=node_severity, signature_tags=proc_tags)
 
     # 2. Attach Process-to-Process fork/clone lineage
     for child_pid, parent_pid in parent_map.items():
         if parent_pid in G and child_pid in G:
             child_type = G.nodes[child_pid].get("type")
-            edge_label = "telemetry_gap" if child_type == "gap" else "clone"
+            is_gap = (child_type == "gap")
+            edge_label = "telemetry_gap" if is_gap else "clone"
+            edge_severity = G.nodes[child_pid].get("severity", 0.0) if is_gap else 1.0
+            child_tags = G.nodes[child_pid].get("signature_tags", [])
             G.add_edge(
-                parent_pid, child_pid, label=edge_label, severity=1.0, signature_tags=[]
+                parent_pid, child_pid, label=edge_label, severity=edge_severity, signature_tags=list(child_tags)
             )
 
     # 3. Inject syscall target nodes with severity weights and signature tags
@@ -68,7 +73,8 @@ def build_cascade_graph(
         target = event["target"]
         evt_type = event["type"]
         severity = event.get("severity", 0.0)
-        tags = sorted(sig_tags_by_event.get(evt_idx, set()))
+        evt_sig_tags = set(event.get("signature_tags", [])) | set(event.get("flags", []))
+        tags = sorted(sig_tags_by_event.get(evt_idx, set()) | evt_sig_tags)
 
         if pid not in G:
             G.add_node(
@@ -191,6 +197,7 @@ def build_cascade_graph(
             "clone",
             "fork",
             "vfork",
+            "exit",
         ):
             node_id = f"{evt_type}_{pid}_{target[:40]}"
             G.add_node(

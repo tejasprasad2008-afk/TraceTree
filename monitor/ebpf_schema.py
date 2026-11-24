@@ -152,6 +152,9 @@ class EventExit(ctypes.LittleEndianStructure):
 
 
 class EventLost(ctypes.LittleEndianStructure):
+    # NOTE: lost_count in current captures may be inflated by a known
+    # kernel-side double count that is being fixed, and must not be
+    # used as an exact figure.
     _fields_ = [
         ("header", EventHeader),                               # offset 0,   size 80
         ("lost_count", ctypes.c_uint64),                       # offset 80,  size 8
@@ -527,13 +530,25 @@ def map_ebpf_to_parsed_data(
         pid_incarnation_map[comp_key] = key
         return key
 
-    # Pass 1: Identify the index of the first EXEC event for each process identity (tgid, start_time_ns)
+    # Identify the index of the first LOST event in stream order (if any)
+    first_lost_idx: Optional[int] = None
+    for idx, evt in enumerate(decoded_events):
+        if evt.get("event_type") == TRACETREE_EVENT_LOST:
+            first_lost_idx = idx
+            break
+
+    # Pass 1: Identify all EXEC indices per process identity (tgid, start_time_ns)
     first_exec_indices: Dict[Tuple[int, int], int] = {}
+    exec_indices_by_ident: Dict[Tuple[int, int], List[int]] = {}
     for idx, evt in enumerate(decoded_events):
         if evt.get("event_type") == TRACETREE_EVENT_EXEC:
             ident = (evt.get("tgid", 0), evt.get("start_time_ns", 0))
             if ident not in first_exec_indices:
                 first_exec_indices[ident] = idx
+            exec_indices_by_ident.setdefault(ident, []).append(idx)
+
+    # Track process identities introduced prior to each event (via earlier FORK child or EXEC)
+    known_identities: Set[Tuple[int, int]] = set()
 
     first_ts_ns = decoded_events[0]["ts_ns"] if decoded_events else 0
     sequence_id = 0
@@ -549,6 +564,7 @@ def map_ebpf_to_parsed_data(
         start_time_ns = evt.get("start_time_ns", 0)
         proc_key = get_proc_key(tgid, start_time_ns)
         pid_str = proc_key
+        evt_signature_tags: List[str] = []
 
         # Phase attribution: events before the process identity's first EXEC are "pre_exec".
         # Events at or after first EXEC are "post_exec". Process identities with no EXEC get "unknown".
@@ -593,6 +609,7 @@ def map_ebpf_to_parsed_data(
         }
 
         if evt_type == TRACETREE_EVENT_EXEC:
+            known_identities.add(ident)
             target = evt.get("filename", "")
             proc["command"] = target.split("/")[-1] if target else proc["command"]
             is_benign = target in BENIGN_BINARIES or evt.get("retval", 0) < 0
@@ -720,6 +737,21 @@ def map_ebpf_to_parsed_data(
                     "files": [],
                     "syscall_counts": {},
                 }
+            child_ident = (child_tgid, child_start_time_ns)
+            known_identities.add(child_ident)
+
+            # Check if child later has an EXEC in stream
+            child_exec_indices = exec_indices_by_ident.get(child_ident, [])
+            has_later_exec = any(exec_idx > evt_idx for exec_idx in child_exec_indices)
+            if first_lost_idx is not None and evt_idx > first_lost_idx and not has_later_exec:
+                tag = "after_gap_no_exec"
+                evt_signature_tags.append(tag)
+                suspicious_flags.append(tag)
+                proc.setdefault("signature_tags", []).append(tag)
+                proc.setdefault("flags", []).append(tag)
+                processes[child_key].setdefault("signature_tags", []).append(tag)
+                processes[child_key].setdefault("flags", []).append(tag)
+
             severity = 0.5
             details.update({
                 "child_tgid": child_tgid,
@@ -727,6 +759,8 @@ def map_ebpf_to_parsed_data(
                 "child_start_time_ns": child_start_time_ns,
                 "clone_flags": evt.get("clone_flags", 0),
             })
+            if evt_signature_tags:
+                details["flags"] = list(evt_signature_tags)
 
         elif evt_type == TRACETREE_EVENT_PTRACE:
             target = f"target_pid={evt.get('target_pid')},req={evt.get('request')}"
@@ -743,13 +777,30 @@ def map_ebpf_to_parsed_data(
         elif evt_type == TRACETREE_EVENT_EXIT:
             target = f"exit_code={evt.get('exit_code')}"
             severity = 0.0
+            if (
+                first_lost_idx is not None
+                and evt_idx > first_lost_idx
+                and ident not in known_identities
+            ):
+                tag = "after_gap_unknown_origin"
+                evt_signature_tags.append(tag)
+                suspicious_flags.append(tag)
+                proc.setdefault("signature_tags", []).append(tag)
+                proc.setdefault("flags", []).append(tag)
+
+            known_identities.add(ident)
             details.update({
                 "exit_code": evt.get("exit_code", 0),
                 "signal": evt.get("signal", 0),
                 "is_group_exit": evt.get("is_group_exit", False),
             })
+            if evt_signature_tags:
+                details["flags"] = list(evt_signature_tags)
 
         elif evt_type == TRACETREE_EVENT_LOST:
+            # NOTE: lost_count in current captures may be inflated by a known
+            # kernel-side double count that is being fixed, and must not be
+            # used as an exact figure.
             lost_count = evt.get("lost_count", 0)
             reason_code = evt.get("reason_code", 0)
             reason_str = LOST_REASON_NAMES.get(reason_code, f"code_{reason_code}")
@@ -773,6 +824,7 @@ def map_ebpf_to_parsed_data(
                 "pid": gap_id,
                 "command": f"[GAP: {lost_count} events lost ({reason_str})]",
                 "type": "gap",
+                "severity": severity,
                 "children": [],
                 "network": [],
                 "files": [],
@@ -805,6 +857,10 @@ def map_ebpf_to_parsed_data(
             "is_cloud_metadata": is_metadata if evt_type == TRACETREE_EVENT_CONNECT else False,
             "phase": phase,
         }
+        if evt_signature_tags:
+            out_event["signature_tags"] = list(evt_signature_tags)
+            out_event["flags"] = list(evt_signature_tags)
+            out_event["tags"] = list(evt_signature_tags)
         syscalls_executed.append(out_event)
 
     return {
