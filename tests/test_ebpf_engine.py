@@ -34,8 +34,12 @@ from monitor.ebpf_engine import (
     EbpfUnavailable,
     EbpfLoaderError,
     EXPECTED_SIZES,
+    FRAME_MAGIC,
+    FRAME_MAGIC_BYTES,
+    FRAME_HEADER_SIZE,
     check_ebpf_availability,
     decode_stream,
+    encode_framed_event,
 )
 
 
@@ -579,18 +583,27 @@ def test_capture_1_defect2_pre_exec_phase():
     for e in tgid_155979_post:
         assert e["phase"] == "post_exec", f"Expected post_exec for tgid 155979 event {e['type']} seq={e['sequence_id']}, got {e['phase']}"
 
-    # Verify file edges carry phase
+    # Verify file edges carry phase and pre_exec is isolated onto 155979#pre_exec
     raw_graph = graph_data["raw_graph"]
-    # Pre-exec file open: /etc/passwd
-    assert raw_graph["155979"]["file_/etc/passwd"]["phase"] == "pre_exec"
+    assert "155979#pre_exec" in raw_graph
+    assert raw_graph.nodes["155979#pre_exec"]["type"] == "runtime_init"
+    assert raw_graph.nodes["155979#pre_exec"]["phase"] == "pre_exec"
+    assert raw_graph["155979#pre_exec"]["155979"]["label"] == "runtime_init_exec"
+    # Pre-exec file open: /etc/passwd isolated on 155979#pre_exec with severity 0.0
+    assert raw_graph["155979#pre_exec"]["file_/etc/passwd"]["phase"] == "pre_exec"
+    assert raw_graph["155979#pre_exec"]["file_/etc/passwd"]["severity"] == 0.0
+    assert "file_/etc/passwd" not in raw_graph["155979"]
     # Post-exec file open: /dev/null
     assert raw_graph["155979"]["file_/dev/null"]["phase"] == "post_exec"
 
     # Verify parsed_data process file_entries carry phase
-    proc_files = parsed["processes"]["155979"]["file_entries"]
-    passwd_entries = [fe for fe in proc_files if fe["raw_path"] == "/etc/passwd"]
+    pre_proc_files = parsed["processes"]["155979#pre_exec"]["file_entries"]
+    passwd_entries = [fe for fe in pre_proc_files if fe["raw_path"] == "/etc/passwd"]
     assert len(passwd_entries) == 1
     assert passwd_entries[0]["phase"] == "pre_exec"
+
+    proc_files = parsed["processes"]["155979"]["file_entries"]
+    assert not any(fe["raw_path"] == "/etc/passwd" for fe in proc_files)
     devnull_entries = [fe for fe in proc_files if fe["raw_path"] == "/dev/null"]
     assert len(devnull_entries) == 1
     assert devnull_entries[0]["phase"] == "post_exec"
@@ -684,4 +697,792 @@ def test_strace_graph_has_no_phase_key():
         if os.path.exists(tf_name):
             os.unlink(tf_name)
 
+
+# --------------------------------------------------------------------------- #
+#  Tests 17+: R2 Stream Framing, Pre-exec Isolation & Relative Openat Paths
+# --------------------------------------------------------------------------- #
+
+
+def test_framed_stream_roundtrip_and_split_chunks():
+    """Verify 12-byte framed envelope round-trips across 1-byte, mid-header, and mid-payload splits."""
+    r1 = encode_framed_event(_make_dummy_exec(tgid=101, filename="/bin/sh", argv="sh -c id"))
+    r2 = encode_framed_event(_make_dummy_openat(tgid=101, path="/etc/hosts"))
+    r3 = encode_framed_event(_make_dummy_connect(tgid=101, port=443))
+    full = r1 + r2 + r3
+
+    # Split across 1-byte, mid-12B-header (byte 5), mid-payload, and boundary splits
+    chunks = [full[:1], full[1:5], full[5:12], full[12:100], full[100:len(r1)+6], full[len(r1)+6:]]
+
+    for framed_arg in (True, None):
+        stats: Dict[str, Any] = {}
+        events = decode_stream(chunks, stats=stats, framed=framed_arg)
+        assert len(events) == 3
+        assert events[0]["filename"] == "/bin/sh"
+        assert events[1]["path"] == "/etc/hosts"
+        assert events[2]["port"] == 443
+        assert stats["framing_mode"] == "framed"
+        assert stats["corrupt_frames"] == 0
+        assert stats["bad_crc_count"] == 0
+        assert stats["bad_magic_count"] == 0
+        assert stats["discarded_bytes"] == 0
+        assert stats["unconsumed_bytes"] == 0
+
+
+def test_framed_bitflip_crc_mismatch_and_resync():
+    """Verify bit-flipped payload fails CRC32 check and resyncs to subsequent valid frame."""
+    r1 = encode_framed_event(_make_dummy_exec(tgid=201, filename="/bin/ls"))
+    bad_payload = bytearray(_make_dummy_openat(tgid=201, path="/etc/passwd"))
+    bad_payload[120] ^= 0x01  # Flip 1 bit in path
+    r_bad = struct.pack("<III", FRAME_MAGIC, len(bad_payload), 0xDEADBEEF) + bytes(bad_payload)
+    # Also test exact header CRC with corrupted payload byte
+    r_bad_flip = bytearray(encode_framed_event(_make_dummy_openat(tgid=201, path="/etc/shadow")))
+    r_bad_flip[FRAME_HEADER_SIZE + 50] ^= 0x80
+    r2 = encode_framed_event(_make_dummy_connect(tgid=201, port=8443))
+
+    stream = r1 + r_bad + bytes(r_bad_flip) + r2
+    stats: Dict[str, Any] = {}
+    events = decode_stream([stream], stats=stats, framed=True)
+
+    assert len(events) == 2
+    assert events[0]["filename"] == "/bin/ls"
+    assert events[1]["port"] == 8443
+    assert stats["bad_crc_count"] == 2
+    assert stats["corrupt_frames"] >= 2
+    assert stats["corrupt_records_count"] == stats["corrupt_frames"]
+    assert stats["discarded_bytes"] == len(r_bad) + len(r_bad_flip)
+    assert stats["noise_bytes_skipped"] == stats["discarded_bytes"]
+
+
+def test_framed_strict_resync_ignores_injected_raw_v1_header():
+    """
+    In framed mode, an injected raw V1 header (\\x01\\x00\\x00\\x00 + type=2, size=360)
+    inside corrupted bytes MUST NOT yield a phantom event; resync locks only on FRAME_MAGIC_BYTES.
+    """
+    fake_raw = encode_event(
+        TRACETREE_EVENT_OPENAT,
+        {"tgid": 9999, "comm": "phantom"},
+        {"path": "/etc/shadow", "dfd": -100},
+    )
+    corrupt_prefix = b"\xaa\xbb\xcc\xdd" + fake_raw + b"\x11\x22\x33"
+    genuine = encode_framed_event(_make_dummy_connect(tgid=301, port=443))
+
+    stats: Dict[str, Any] = {}
+    events = decode_stream([corrupt_prefix + genuine], stats=stats, framed=True)
+
+    assert len(events) == 1
+    assert events[0]["tgid"] == 301
+    assert events[0]["event_type"] == TRACETREE_EVENT_CONNECT
+    assert stats["bad_magic_count"] >= 1
+    assert stats["resync_count"] >= 1
+    assert stats["discarded_bytes"] == len(corrupt_prefix)
+
+
+def test_framed_truncated_frame_before_valid_frame():
+    """
+    A truncated frame claiming 360 bytes (only 100 payload bytes written) followed immediately
+    by a valid framed record must recover the valid frame by resyncing from offset 1.
+    """
+    truncated_payload = _make_dummy_openat(tgid=401, path="/etc/hosts")[:100]
+    truncated_hdr = struct.pack("<III", FRAME_MAGIC, 360, 0x12345678)
+    truncated_frame = truncated_hdr + truncated_payload
+    valid_frame = encode_framed_event(_make_dummy_connect(tgid=402, port=80))
+
+    # Case 1: only truncated + valid before EOF
+    stats_eof: Dict[str, Any] = {}
+    events_eof = decode_stream([truncated_frame + valid_frame], stats=stats_eof, framed=True)
+    assert len(events_eof) == 1
+    assert events_eof[0]["tgid"] == 402
+    assert stats_eof["corrupt_frames"] >= 1
+    assert stats_eof["resync_count"] >= 1
+    assert stats_eof["discarded_bytes"] == len(truncated_frame)
+
+    # Case 2: followed by another valid frame (so CRC check runs mid-stream)
+    valid_frame2 = encode_framed_event(_make_dummy_exec(tgid=403, filename="/bin/echo"))
+    stats_mid: Dict[str, Any] = {}
+    events_mid = decode_stream([truncated_frame + valid_frame + valid_frame2], stats=stats_mid, framed=True)
+    assert len(events_mid) == 2
+    assert [e["tgid"] for e in events_mid] == [402, 403]
+
+
+def test_framed_invalid_payload_len_rejected_fast():
+    """Huge or invalid payload_len is rejected immediately without stalling or OOM."""
+    bad_hdr_huge = struct.pack("<III", FRAME_MAGIC, 0x7FFFFFFF, 0)
+    bad_hdr_500 = struct.pack("<III", FRAME_MAGIC, 500, 0) + b"\x00" * 50
+    valid = encode_framed_event(_make_dummy_openat(tgid=501, path="/tmp/ok"))
+
+    stats: Dict[str, Any] = {}
+    events = decode_stream([bad_hdr_huge + bad_hdr_500 + valid], stats=stats, framed=True)
+
+    assert len(events) == 1
+    assert events[0]["tgid"] == 501
+    assert stats["bad_size_count"] == 2
+    assert stats["corrupt_frames"] == 2
+
+
+def test_framed_explicit_true_rejects_raw_and_autodetect_supports_both():
+    """framed=True rejects raw V1 streams; framed=None auto-detects both framed and raw V1."""
+    raw_rec = _make_dummy_exec(tgid=601, filename="/bin/true")
+    framed_rec = encode_framed_event(raw_rec)
+
+    stats_strict: Dict[str, Any] = {}
+    events_strict = decode_stream([raw_rec], stats=stats_strict, framed=True)
+    assert len(events_strict) == 0
+    assert stats_strict["bad_magic_count"] >= 1
+
+    stats_auto_raw: Dict[str, Any] = {}
+    events_auto_raw = decode_stream([raw_rec], stats=stats_auto_raw, framed=None)
+    assert len(events_auto_raw) == 1
+    assert stats_auto_raw["framing_mode"] == "raw"
+
+    stats_auto_framed: Dict[str, Any] = {}
+    events_auto_framed = decode_stream([framed_rec], stats=stats_auto_framed, framed=None)
+    assert len(events_auto_framed) == 1
+    assert stats_auto_framed["framing_mode"] == "framed"
+
+
+def test_ebpf_engine_propagates_diagnostics_and_raw_flag(monkeypatch):
+    """Verify EbpfEngine.get_parsed_data()['stats'] propagates framing diagnostics and framed=False passes --raw."""
+    engine = EbpfEngine(cgroup_id=42, check_platform=False, framed=True)
+    r1 = encode_framed_event(_make_dummy_exec(tgid=701, filename="/bin/ls"))
+    bad = FRAME_MAGIC_BYTES + struct.pack("<II", 500, 0) + b"\xff" * 20
+    parsed = engine.consume_stream([bad + r1])
+
+    assert "stats" in parsed
+    assert parsed["stats"]["framing_mode"] == "framed"
+    assert parsed["stats"]["corrupt_frames"] == 1
+    assert parsed["stats"]["bad_size_count"] == 1
+    assert parsed["stats"]["discarded_bytes"] == len(bad)
+
+    captured_cmds = []
+
+    class _DummyProc:
+        def __init__(self, cmd, **kwargs):
+            captured_cmds.append(cmd)
+            self.stdout = None
+            self.stderr = None
+
+        def poll(self):
+            return 1
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: _DummyProc(cmd, **kw))
+    raw_eng = EbpfEngine(cgroup_id=99, loader_path="/bin/false", check_platform=False, framed=False)
+    with pytest.raises(EbpfLoaderError):
+        raw_eng.start(attach_timeout=0.2)
+    assert "--raw" in captured_cmds[0]
+
+
+def test_pre_exec_runc_init_isolation_across_pipeline():
+    """
+    Synthetic R2 Item 2 verification:
+    runc:[2:INIT] opens /etc/passwd and relative fd=13 path='11' before execve('/bin/sh'),
+    then /bin/sh opens /dev/null and connects to external 93.184.216.34:80.
+    Verifies pre_exec is isolated onto 155979#pre_exec and does NOT inflate workload
+    severity, suspicious_flags, ML score, signatures, or timeline patterns.
+    """
+    from monitor.signatures import load_signatures, match_signatures
+    from monitor.timeline import detect_temporal_patterns
+    from ml.detector import map_features, detect_anomaly, clear_model_cache
+    from cli import build_cascade_tree
+
+    clear_model_cache()
+    events_raw = [
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 100_000_000},
+            {"dfd": -100, "path": "/etc/passwd"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 100_100_000},
+            {"dfd": 13, "path": "11"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 100_200_000},
+            {"child_tgid": 155980, "child_tid": 155980, "child_start_time_ns": 5_100_000},
+        ),
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 100_300_000},
+            {"filename": "/bin/sh", "argv": "sh -c true", "retval": 0},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "sh", "ts_ns": 100_400_000},
+            {"dfd": -100, "path": "/dev/null"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "sh", "ts_ns": 100_500_000},
+            {"family": 2, "port": 80, "addr_class": 2, "addr_bytes": bytes([10, 0, 0, 2]) + b"\x00" * 12},
+        ),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events_raw)
+    assert parsed["event_count"] == 6
+    assert parsed["events"][0]["phase"] == "pre_exec"
+    assert parsed["events"][0]["pid"] == "155979#pre_exec"
+    assert parsed["events"][0]["severity"] == 0.0
+    assert parsed["events"][0]["details"]["sensitive"] is False
+    assert parsed["events"][0]["details"]["runtime_init_sensitive_match"] is True
+    assert parsed["events"][2]["severity"] == 0.0  # pre_exec fork
+    assert parsed["total_severity_score"] == 0.0
+    assert parsed["flags"] == []
+
+    assert "155979#pre_exec" in parsed["processes"]
+    pre_proc = parsed["processes"]["155979#pre_exec"]
+    assert pre_proc["type"] == "runtime_init"
+    assert "runtime-init" in pre_proc["command"]
+    assert "/etc/passwd" in pre_proc["files"]
+
+    sh_proc = parsed["processes"]["155979"]
+    assert sh_proc["command"] == "sh"
+    assert sh_proc["files"] == ["/dev/null"]
+
+    sigs = match_signatures(parsed, load_signatures())
+    assert not any("passwd" in str(s).lower() for s in sigs)
+
+    # Also ensure pre_exec /etc/passwd + post_exec public connect does not fire credential_scan_then_exfil
+    parsed_with_public_conn = map_ebpf_to_parsed_data(events_raw + [
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "sh", "ts_ns": 100_600_000},
+            {"family": 2, "port": 443, "addr_class": 3, "addr_bytes": bytes([93, 184, 216, 34]) + b"\x00" * 12},
+        ),
+    ])
+    temporal = detect_temporal_patterns(parsed_with_public_conn)
+    assert not any(p["pattern_name"] == "credential_scan_then_exfil" for p in temporal)
+
+    graph_data = build_cascade_graph(parsed, sigs)
+    raw_g = graph_data["raw_graph"]
+    assert raw_g.nodes["155979#pre_exec"]["type"] == "runtime_init"
+    assert raw_g["155979#pre_exec"]["155979"]["label"] == "runtime_init_exec"
+    assert raw_g["155979#pre_exec"]["file_/etc/passwd"]["severity"] == 0.0
+    assert graph_data["stats"]["total_severity"] == 0.0
+    assert graph_data["stats"]["max_severity"] == 0.0
+    assert graph_data["stats"]["sensitive_file_count"] == 0
+    assert graph_data["stats"]["file_read_count"] == 1  # only /dev/null
+
+    feats = map_features(graph_data, parsed)
+    assert feats[3] == 1  # file_read_count
+    assert feats[5] == 0.0  # total_severity
+    assert feats[7] == 0  # sensitive_file_count
+    verdict = detect_anomaly(graph_data, parsed)
+    assert verdict.is_malicious is False
+
+    # Verify Rich tree rendering includes runtime_init -> sh
+    tree = build_cascade_tree("test_benign.sh", "shell", graph_data)
+    assert len(tree.children) >= 1
+    assert "runtime-init" in str(tree.children[0].label)
+
+
+def test_openat_at_fdcwd_relative_paths_and_empty_path():
+    """
+    R2 Item 1 edge case:
+    dfd == -100 (AT_FDCWD) non-absolute paths ('11', 'foo.txt', '') map uniformly to
+    relative_unresolved_cwd_{raw_path} (type='relative_unresolved', severity=0.0),
+    while dfd != -100 maps to relative_unresolved_fd{dfd}_{raw_path} and '/etc/passwd' scores 8.0.
+    """
+    events_raw = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1000},
+            {"filename": "/usr/bin/python3", "argv": "python3"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1100},
+            {"dfd": -100, "path": "11"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1200},
+            {"dfd": -100, "path": "foo.txt"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1300},
+            {"dfd": -100, "path": ""},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1400},
+            {"dfd": 13, "path": "11"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1500},
+            {"dfd": -100, "path": "/etc/passwd"},
+        ),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events_raw)
+    graph_data = build_cascade_graph(parsed)
+    nodes_by_id = {n["data"]["id"]: n["data"] for n in graph_data["nodes"]}
+
+    for bad_id in ("file_11", "file_foo.txt", "file_"):
+        assert bad_id not in nodes_by_id
+
+    for expected_id, expected_label in (
+        ("relative_unresolved_cwd_11", "relative to cwd: 11"),
+        ("relative_unresolved_cwd_foo.txt", "relative to cwd: foo.txt"),
+        ("relative_unresolved_cwd_", "relative to cwd: "),
+        ("relative_unresolved_fd13_11", "relative to fd 13: 11"),
+    ):
+        assert expected_id in nodes_by_id
+        assert nodes_by_id[expected_id]["type"] == "relative_unresolved"
+        assert nodes_by_id[expected_id]["severity"] == 0.0
+        assert nodes_by_id[expected_id]["label"] == expected_label
+        assert "relative_unresolved" in nodes_by_id[expected_id]["signature_tags"]
+
+    assert "file_/etc/passwd" in nodes_by_id
+    assert nodes_by_id["file_/etc/passwd"]["severity"] == 8.0
+    assert graph_data["stats"]["file_read_count"] == 1
+    assert graph_data["stats"]["sensitive_file_count"] == 1
+    assert graph_data["stats"]["total_severity"] == 8.0
+
+
+def test_openat_at_fdcwd_sensitive_relative_paths_and_non_cwd_dfd():
+    """
+    Gap 1 verification:
+    - dfd == -100 (AT_FDCWD) relative sensitive paths ('.env', '.ssh/id_rsa') in post_exec
+      are flagged as sensitive file nodes (sensitive=True, severity=8.0, suspicious flag),
+      not suppressed as relative_unresolved.
+    - dfd == -100 relative sensitive paths in pre_exec remain isolated (severity=0.0).
+    - dfd != -100 relative paths (even '.env' or '11') remain relative_unresolved_fd{dfd}_{path}
+      with severity=0.0 and sensitive=False.
+    """
+    events_raw = [
+        # pre_exec .env should still be isolated on #pre_exec with severity 0.0
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "runc:[2:INIT]", "ts_ns": 900},
+            {"dfd": -100, "path": ".env"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1000},
+            {"filename": "/usr/bin/python3", "argv": "python3 app.py"},
+        ),
+        # post_exec AT_FDCWD relative sensitive paths -> severity 8.0
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1100},
+            {"dfd": -100, "path": ".env"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1200},
+            {"dfd": -100, "path": ".ssh/id_rsa"},
+        ),
+        # post_exec AT_FDCWD non-sensitive relative path -> relative_unresolved_cwd_foo.txt
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1300},
+            {"dfd": -100, "path": "foo.txt"},
+        ),
+        # post_exec dfd != -100 even with '.env' and '11' -> relative_unresolved_fd13_*
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1400},
+            {"dfd": 13, "path": ".env"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 3333, "start_time_ns": 2000, "comm": "app", "ts_ns": 1500},
+            {"dfd": 13, "path": "11"},
+        ),
+    ]
+
+    parsed = map_ebpf_to_parsed_data(events_raw)
+    graph_data = build_cascade_graph(parsed)
+    nodes_by_id = {n["data"]["id"]: n["data"] for n in graph_data["nodes"]}
+
+    # Pre-exec AT_FDCWD .env event had runtime_init_sensitive_match=True but severity=0.0
+    pre_env = parsed["events"][0]
+    assert pre_env["phase"] == "pre_exec"
+    assert pre_env["severity"] == 0.0
+    assert pre_env["details"]["sensitive"] is False
+    assert pre_env["details"]["runtime_init_sensitive_match"] is True
+
+    # Post-exec AT_FDCWD .env and .ssh/id_rsa
+    post_env = parsed["events"][2]
+    post_ssh = parsed["events"][3]
+    assert post_env["target"] == ".env"
+    assert post_env["severity"] == 8.0
+    assert post_env["details"]["sensitive"] is True
+    assert post_env["details"]["relative_unresolved"] is False
+
+    assert post_ssh["target"] == ".ssh/id_rsa"
+    assert post_ssh["severity"] == 8.0
+    assert post_ssh["details"]["sensitive"] is True
+    assert post_ssh["details"]["relative_unresolved"] is False
+
+    assert "file_.env" in nodes_by_id
+    assert nodes_by_id["file_.env"]["type"] == "file"
+    assert nodes_by_id["file_.env"]["severity"] == 8.0
+    assert "file_.ssh/id_rsa" in nodes_by_id
+    assert nodes_by_id["file_.ssh/id_rsa"]["type"] == "file"
+    assert nodes_by_id["file_.ssh/id_rsa"]["severity"] == 8.0
+
+    # Suspicious flags raised for both post-exec relative sensitive paths
+    flags_joined = "\n".join(parsed["flags"])
+    assert "attempted access to sensitive path: .env" in flags_joined
+    assert "attempted access to sensitive path: .ssh/id_rsa" in flags_joined
+    assert "3333#pre_exec" not in flags_joined
+
+    # AT_FDCWD non-sensitive
+    assert "relative_unresolved_cwd_foo.txt" in nodes_by_id
+    assert nodes_by_id["relative_unresolved_cwd_foo.txt"]["type"] == "relative_unresolved"
+    assert nodes_by_id["relative_unresolved_cwd_foo.txt"]["severity"] == 0.0
+    assert "file_foo.txt" not in nodes_by_id
+
+    # dfd != -100 even for '.env' and '11' must remain relative_unresolved
+    fd_env_evt = parsed["events"][5]
+    assert fd_env_evt["severity"] == 0.0
+    assert fd_env_evt["details"]["sensitive"] is False
+    assert fd_env_evt["details"]["relative_unresolved"] is True
+    assert "relative_unresolved_fd13_.env" in nodes_by_id
+    assert nodes_by_id["relative_unresolved_fd13_.env"]["type"] == "relative_unresolved"
+    assert nodes_by_id["relative_unresolved_fd13_.env"]["severity"] == 0.0
+    assert "relative_unresolved_fd13_11" in nodes_by_id
+    assert nodes_by_id["relative_unresolved_fd13_11"]["type"] == "relative_unresolved"
+
+    # Workload stats: 2 sensitive files (.env, .ssh/id_rsa), 16.0 total_severity
+    assert graph_data["stats"]["file_read_count"] == 2
+    assert graph_data["stats"]["sensitive_file_count"] == 2
+    assert graph_data["stats"]["total_severity"] == 16.0
+    assert graph_data["stats"]["max_severity"] == 8.0
+
+
+def test_pre_exec_ml_feature_and_verdict_parity_with_and_without_runc_init():
+    """
+    Gap 2 verification:
+    A benign container workload preceded by runc:[2:INIT] pre-exec activity
+    (/etc/passwd, .env, relative fd=13 '11', unix/loopback sockets, pre-exec fork)
+    must produce IDENTICAL ML features (including node_count, edge_count), scores,
+    and AnomalyVerdict as the exact same workload without pre_exec.
+    """
+    from ml.detector import map_features, detect_anomaly, clear_model_cache
+
+    workload_events = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 200_000_000},
+            {"filename": "/bin/sh", "argv": "sh -c echo ok", "retval": 0},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "sh", "ts_ns": 200_100_000},
+            {"dfd": -100, "path": "/dev/null"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "sh", "ts_ns": 200_200_000},
+            {"dfd": -100, "path": "/etc/ld.so.cache"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "sh", "ts_ns": 200_300_000},
+            {"family": 2, "port": 80, "addr_class": 2, "addr_bytes": bytes([10, 0, 0, 2]) + b"\x00" * 12},
+        ),
+    ]
+
+    pre_exec_events = [
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_000_000},
+            {"dfd": -100, "path": "/etc/passwd"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_100_000},
+            {"dfd": -100, "path": ".env"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_200_000},
+            {"dfd": 13, "path": "11"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_300_000},
+            {"family": 1, "port": 0, "addr_class": 4, "unix_path": "/run/containerd/containerd.sock"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_400_000},
+            {"family": 2, "port": 53, "addr_class": 1, "addr_bytes": bytes([127, 0, 0, 1]) + b"\x00" * 12},
+        ),
+        encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_500_000},
+            {"child_tgid": 4445, "child_tid": 4445, "child_start_time_ns": 9_050_000},
+        ),
+    ]
+
+    parsed_without = map_ebpf_to_parsed_data(workload_events)
+    graph_without = build_cascade_graph(parsed_without)
+
+    parsed_with = map_ebpf_to_parsed_data(pre_exec_events + workload_events)
+    graph_with = build_cascade_graph(parsed_with)
+
+    # Runtime-init nodes/edges remain present in the graph for forensic visibility
+    assert "4444#pre_exec" in graph_with["raw_graph"]
+    assert graph_with["stats"]["runtime_init_node_count"] > 0
+    assert graph_with["stats"]["runtime_init_edge_count"] > 0
+
+    # Workload stats & ML features must be strictly identical
+    for key in (
+        "node_count",
+        "edge_count",
+        "network_conn_count",
+        "file_read_count",
+        "total_severity",
+        "max_severity",
+        "suspicious_network_count",
+        "sensitive_file_count",
+    ):
+        assert graph_with["stats"][key] == graph_without["stats"][key], f"Mismatch for {key}"
+
+    assert parsed_with["flags"] == parsed_without["flags"] == []
+    assert parsed_with["network_destinations"] == parsed_without["network_destinations"]
+
+    feats_without = map_features(graph_without, parsed_without)
+    feats_with = map_features(graph_with, parsed_with)
+    assert feats_with == feats_without
+
+    clear_model_cache()
+    verdict_without = detect_anomaly(graph_without, parsed_without)
+    clear_model_cache()
+    verdict_with = detect_anomaly(graph_with, parsed_with)
+
+    assert verdict_with.is_malicious == verdict_without.is_malicious is False
+    assert verdict_with.risk_score == verdict_without.risk_score
+    assert verdict_with.ml_probability == verdict_without.ml_probability
+    assert verdict_with.reasons == verdict_without.reasons
+
+
+def test_framed_autodetect_rejects_magic_bitflip_and_leading_raw_collision():
+    """
+    Iteration 2 regression (Defect 1):
+    Under framed=None, a 1-bit flip in frame 1's TRCE magic or a leading raw-V1 header
+    pattern preceding a TRCE frame MUST lock mode='framed' and MUST NOT downgrade to
+    mode='raw' and bypass CRC32.
+    """
+    f1 = bytearray(encode_framed_event(_make_dummy_exec(tgid=901, filename="/bin/sh")))
+    f1[0] ^= 0x01  # 1-bit flip in magic
+    f1[FRAME_HEADER_SIZE + 80] ^= 0xFF  # Corrupt payload
+
+    f2_bad_crc = bytearray(encode_framed_event(_make_dummy_openat(tgid=901, path="/etc/passwd")))
+    f2_bad_crc[FRAME_HEADER_SIZE + 80] ^= 0xFF  # Corrupt payload while magic remains TRCE
+
+    # Case A: corrupt magic frame 1 + corrupt CRC frame 2
+    stats_a: Dict[str, Any] = {}
+    events_a = decode_stream([bytes(f1) + bytes(f2_bad_crc)], stats=stats_a, framed=None)
+    assert len(events_a) == 0
+    assert stats_a["framing_mode"] == "framed"
+    assert stats_a["bad_magic_count"] >= 1
+    assert stats_a["bad_crc_count"] >= 1
+    assert stats_a["corrupt_frames"] >= 2
+
+    # Case B: single frame with 1-bit magic flip + corrupt payload
+    stats_b: Dict[str, Any] = {}
+    events_b = decode_stream([bytes(f1)], stats=stats_b, framed=None)
+    assert len(events_b) == 0
+    assert stats_b["framing_mode"] == "framed"
+    assert stats_b["bad_magic_count"] >= 1
+    assert stats_b["corrupt_frames"] >= 1
+
+    # Case C: leading fake raw FORK header (at offset 0 and after noise) before genuine framed EXEC
+    fake_raw_fork = struct.pack("<IHH", TRACETREE_EVENT_VERSION, TRACETREE_EVENT_FORK, 104) + b"\x00" * 96
+    genuine1 = encode_framed_event(_make_dummy_exec(tgid=902, filename="/bin/echo"))
+
+    for prefix in (fake_raw_fork, b"\xaa\xbb\xcc" + fake_raw_fork):
+        stats_c: Dict[str, Any] = {}
+        events_c = decode_stream([prefix + genuine1], stats=stats_c, framed=None)
+        assert len(events_c) == 1
+        assert events_c[0]["event_type"] == TRACETREE_EVENT_EXEC
+        assert events_c[0]["tgid"] == 902
+        assert stats_c["framing_mode"] == "framed"
+        assert stats_c["bad_magic_count"] >= 1
+
+
+def test_framed_eof_truncated_frame_increments_corrupt_frames():
+    """
+    Iteration 2 regression (Defect 4):
+    A trailing truncated frame (either truncated payload or truncated 12B header) at EOF
+    in framed mode must increment corrupt_frames / corrupt_records_count alongside
+    unconsumed_bytes and discarded_bytes.
+    """
+    genuine1 = encode_framed_event(_make_dummy_exec(tgid=911, filename="/bin/ls"))
+    genuine2 = encode_framed_event(_make_dummy_openat(tgid=911, path="/etc/hosts"))
+
+    # Truncated mid-payload at EOF (50 bytes)
+    stats_payload: Dict[str, Any] = {}
+    events_payload = decode_stream([genuine1 + genuine2[:50]], stats=stats_payload, framed=True)
+    assert len(events_payload) == 1
+    assert stats_payload["unconsumed_bytes"] == 50
+    assert stats_payload["discarded_bytes"] == 50
+    assert stats_payload["corrupt_frames"] == 1
+    assert stats_payload["corrupt_records_count"] == 1
+
+    # Truncated mid-12B-header at EOF (6 bytes)
+    stats_hdr: Dict[str, Any] = {}
+    events_hdr = decode_stream([genuine1 + genuine2[:6]], stats=stats_hdr, framed=True)
+    assert len(events_hdr) == 1
+    assert stats_hdr["unconsumed_bytes"] == 6
+    assert stats_hdr["discarded_bytes"] == 6
+    assert stats_hdr["corrupt_frames"] == 1
+    assert stats_hdr["corrupt_records_count"] == 1
+
+
+def test_pre_exec_connect_and_ptrace_do_not_leak_flags_or_flip_ml():
+    """
+    Iteration 2 regression (Defect 2):
+    pre_exec CONNECT (to cloud metadata 169.254.169.254:80 or suspicious port 4444)
+    and pre_exec PTRACE must zero severity/risk_score, emit no suspicious_flags,
+    preserve audit details, and leave ml.detector.detect_anomaly() invariant.
+    """
+    from ml.detector import map_features, detect_anomaly, clear_model_cache
+
+    # 6 benign public HTTPS :443 connects -> total_severity == 30.0 (critical threshold),
+    # 0 concrete threat flags, so detect_anomaly() must remain is_malicious=False.
+    workload_events = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 600, "tid": 600, "start_time_ns": 1_000_000, "comm": "runc:[2:INIT]", "ts_ns": 200_000_000},
+            {"filename": "/bin/sh", "argv": "sh -c true", "retval": 0},
+        ),
+    ] + [
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 600, "tid": 600, "start_time_ns": 1_000_000, "comm": "curl", "ts_ns": 200_100_000 + i * 1000},
+            {"family": 2, "port": 443, "addr_class": 3, "addr_bytes": bytes([93, 184, 216, 34 + i]) + b"\x00" * 12},
+        )
+        for i in range(6)
+    ]
+
+    pre_exec_events = [
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 600, "tid": 600, "start_time_ns": 1_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_000_000},
+            {"family": 2, "port": 80, "addr_class": 3, "addr_bytes": bytes([169, 254, 169, 254]) + b"\x00" * 12},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 600, "tid": 600, "start_time_ns": 1_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_100_000},
+            {"family": 2, "port": 4444, "addr_class": 3, "addr_bytes": bytes([198, 51, 100, 1]) + b"\x00" * 12},
+        ),
+        encode_event(
+            TRACETREE_EVENT_PTRACE,
+            {"tgid": 600, "tid": 600, "start_time_ns": 1_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_200_000},
+            {"request": 16, "target_pid": 601, "addr": 0, "data": 0, "retval": 0},
+        ),
+    ]
+
+    parsed_without = map_ebpf_to_parsed_data(workload_events)
+    graph_without = build_cascade_graph(parsed_without)
+    parsed_with = map_ebpf_to_parsed_data(pre_exec_events + workload_events)
+    graph_with = build_cascade_graph(parsed_with)
+
+    assert parsed_with["flags"] == parsed_without["flags"] == []
+    assert parsed_with["total_severity_score"] == parsed_without["total_severity_score"] == 30.0
+    for idx in range(3):
+        ev = parsed_with["events"][idx]
+        assert ev["phase"] == "pre_exec"
+        assert ev["severity"] == 0.0
+        assert ev["details"]["runtime_init_suspicious_match"] is True
+        if ev["type"] == "connect":
+            assert ev["details"]["risk_score"] == 0.0
+
+    assert map_features(graph_with, parsed_with) == map_features(graph_without, parsed_without)
+
+    clear_model_cache()
+    verdict_without = detect_anomaly(graph_without, parsed_without)
+    clear_model_cache()
+    verdict_with = detect_anomaly(graph_with, parsed_with)
+    assert verdict_with.is_malicious == verdict_without.is_malicious is False
+    assert verdict_with.risk_score == verdict_without.risk_score
+    assert verdict_with.reasons == verdict_without.reasons
+
+
+def test_pre_exec_unexeced_fork_child_exit_isolated_from_graph_stats_and_ml():
+    """
+    Iteration 2 regression (Defect 3):
+    An un-execed child (and grandchild) forked during pre_exec that later emits EXIT
+    must retain phase='pre_exec' and pre_exec_only=True so graph_stats['node_count'],
+    graph_stats['edge_count'], and ml.detector.map_features() remain strictly invariant.
+    """
+    from ml.detector import map_features, detect_anomaly, clear_model_cache
+
+    workload_events = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 500, "tid": 500, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 200_000_000},
+            {"filename": "/bin/sh", "argv": "sh -c echo ok", "retval": 0},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 500, "tid": 500, "start_time_ns": 5_000_000, "comm": "sh", "ts_ns": 200_100_000},
+            {"dfd": -100, "path": "/dev/null"},
+        ),
+        encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 500, "tid": 500, "start_time_ns": 5_000_000, "comm": "sh", "ts_ns": 200_200_000},
+            {"family": 2, "port": 80, "addr_class": 2, "addr_bytes": bytes([10, 0, 0, 2]) + b"\x00" * 12},
+        ),
+    ]
+
+    pre_exec_fork_exit = [
+        encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 500, "tid": 500, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_000_000},
+            {"child_tgid": 501, "child_tid": 501, "child_start_time_ns": 5_100_000},
+        ),
+        encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 501, "tid": 501, "start_time_ns": 5_100_000, "comm": "runc:[2:INIT]", "ts_ns": 199_100_000},
+            {"child_tgid": 502, "child_tid": 502, "child_start_time_ns": 5_200_000},
+        ),
+        encode_event(
+            TRACETREE_EVENT_EXIT,
+            {"tgid": 502, "tid": 502, "start_time_ns": 5_200_000, "comm": "runc:[2:INIT]", "ts_ns": 199_200_000},
+            {"exit_code": 0, "signal": 0, "is_group_exit": True},
+        ),
+        encode_event(
+            TRACETREE_EVENT_EXIT,
+            {"tgid": 501, "tid": 501, "start_time_ns": 5_100_000, "comm": "runc:[2:INIT]", "ts_ns": 199_300_000},
+            {"exit_code": 0, "signal": 0, "is_group_exit": True},
+        ),
+    ]
+
+    parsed_without = map_ebpf_to_parsed_data(workload_events)
+    graph_without = build_cascade_graph(parsed_without)
+    parsed_with = map_ebpf_to_parsed_data(pre_exec_fork_exit + workload_events)
+    graph_with = build_cascade_graph(parsed_with)
+
+    raw_g = graph_with["raw_graph"]
+    assert raw_g.nodes["501"].get("pre_exec_only") is True
+    assert raw_g.nodes["502"].get("pre_exec_only") is True
+    assert "501" in parsed_with["processes"]
+    assert "exec_target" not in parsed_with["processes"]["501"]
+
+    for key in ("node_count", "edge_count", "network_conn_count", "file_read_count", "total_severity", "max_severity"):
+        assert graph_with["stats"][key] == graph_without["stats"][key], f"Mismatch for {key}"
+
+    assert map_features(graph_with, parsed_with) == map_features(graph_without, parsed_without)
+
+    clear_model_cache()
+    v_without = detect_anomaly(graph_without, parsed_without)
+    clear_model_cache()
+    v_with = detect_anomaly(graph_with, parsed_with)
+    assert v_with.is_malicious == v_without.is_malicious is False
+    assert v_with.risk_score == v_without.risk_score
 

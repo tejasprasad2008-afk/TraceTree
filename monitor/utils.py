@@ -1,6 +1,6 @@
 
 import re
-from typing import List, Set, FrozenSet, Tuple
+from typing import Any, Dict, List, Set, FrozenSet, Tuple
 
 # --- Shared Constants ---
 
@@ -9,10 +9,17 @@ BENIGN_BINARIES: FrozenSet[str] = frozenset([
     "/usr/local/bin/python", "/usr/bin/python",
     "/usr/local/bin/python3", "/usr/bin/python3",
     "/usr/bin/sh", "/usr/local/bin/sh",
-    "/bin/sh", "/bin/bash",
+    "/bin/sh", "/bin/bash", "/usr/bin/bash",
     "/usr/local/bin/npm", "/usr/bin/npm",
     "/usr/local/bin/node", "/usr/bin/node",
-    "/usr/bin/ip", "/sbin/ip",
+    "/usr/bin/ip", "/sbin/ip", "/usr/sbin/ip",
+    "/bin/ls", "/usr/bin/ls",
+    "/bin/id", "/usr/bin/id",
+    "/bin/echo", "/usr/bin/echo",
+    "/bin/cat", "/usr/bin/cat",
+    "/bin/sleep", "/usr/bin/sleep",
+    "/bin/env", "/usr/bin/env",
+    "/bin/true", "/usr/bin/true",
     # pip calls these for platform fingerprinting (wheel tag selection)
     "/usr/bin/uname", "/bin/uname", "/usr/local/bin/uname",
     "/usr/sbin/uname", "/usr/local/sbin/uname", "/sbin/uname",
@@ -120,3 +127,41 @@ def is_secret_path(path: str) -> bool:
     if not path:
         return False
     return bool(_SECRET_REGEX.search(path))
+
+
+def is_external_connect(event: Dict[str, Any]) -> bool:
+    """
+    Check if a connect event targets an external (non-local, non-registry) network destination.
+
+    Excludes:
+    - Non-connect events
+    - Local UNIX domain sockets (category=='unix', family==1, path starting with '/' or '@', or 'unix_socket')
+    - Loopback addresses (category=='loopback', 127.0.0.0/8, ::1, localhost)
+    - Known-safe package registries (category=='safe_registry' or KNOWN_SAFE_NETWORKS prefix)
+    """
+    if event.get("type") != "connect":
+        return False
+
+    details = event.get("details", {})
+    if isinstance(details, dict):
+        cat = details.get("category", "")
+        if cat in ("safe_registry", "unix", "loopback"):
+            return False
+        if details.get("family") == 1 or details.get("addr_class_name") in ("unix", "loopback"):
+            return False
+
+    target = str(event.get("target", "") or "")
+    if not target or target == "unix_socket" or target.startswith("/") or target.startswith("@"):
+        return False
+
+    if target.startswith("["):
+        ip = target[1:].split("]", 1)[0]
+    elif target.count(":") == 1:
+        ip = target.split(":", 1)[0]
+    else:
+        ip = target
+
+    if ip.startswith("127.") or ip in ("::1", "localhost"):
+        return False
+
+    return not any(ip.startswith(p) for p in KNOWN_SAFE_NETWORKS)

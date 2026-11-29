@@ -21,7 +21,7 @@ from monitor.ebpf_schema import (
     encode_event,
     map_ebpf_to_parsed_data,
 )
-from monitor.ebpf_engine import decode_stream
+from monitor.ebpf_engine import decode_stream, encode_framed_event, FRAME_MAGIC
 from monitor.parser import parse_strace_log
 from graph.builder import build_cascade_graph
 
@@ -293,3 +293,119 @@ def test_tt_stress_overflow_real_capture():
     ]
     assert len(tagged_forks) == 10
     assert "after_gap_no_exec" in parsed_full["flags"]
+
+
+def test_framed_stream_lost_adjacent_to_corrupt_frame():
+    """
+    Verify LOST events survive stream resync when adjacent to corrupt/bit-flipped frames
+    in strict framed mode (framed=True), and still produce gap nodes and after_gap tags.
+    """
+    import struct
+
+    e_exec = encode_framed_event(
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            _header(TRACETREE_EVENT_EXEC, tgid=1001, start_time_ns=1_000_000, ts_ns=1_001_000),
+            {"filename": "/usr/bin/test_proc", "argv": "test_proc", "retval": 0},
+        )
+    )
+    bad_payload = bytearray(
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            _header(TRACETREE_EVENT_OPENAT, tgid=1001, start_time_ns=1_000_000, ts_ns=1_001_500),
+            {"dfd": -100, "path": "/tmp/corrupt"},
+        )
+    )
+    bad_payload[110] ^= 0xFF
+    corrupt_frame = struct.pack("<III", FRAME_MAGIC, len(bad_payload), 0x11223344) + bytes(bad_payload)
+
+    e_lost = encode_framed_event(
+        encode_event(
+            TRACETREE_EVENT_LOST,
+            _header(TRACETREE_EVENT_LOST, tgid=1001, start_time_ns=1_000_000, ts_ns=1_002_000),
+            {
+                "lost_count": 33,
+                "window_start_ns": 1_001_100,
+                "window_end_ns": 1_001_900,
+                "reason_code": TRACETREE_LOST_RESERVE_FAIL,
+            },
+        )
+    )
+    e_orphan_exit = encode_framed_event(
+        encode_event(
+            TRACETREE_EVENT_EXIT,
+            _header(TRACETREE_EVENT_EXIT, tgid=888, start_time_ns=888_000, ts_ns=1_003_000),
+            {"exit_code": 0, "signal": 0, "is_group_exit": True},
+        )
+    )
+
+    stats = {}
+    decoded = decode_stream([e_exec, corrupt_frame + e_lost, e_orphan_exit], stats=stats, framed=True)
+    assert len(decoded) == 3
+    assert stats["corrupt_frames"] == 1
+    assert stats["bad_crc_count"] == 1
+    assert stats["resync_count"] >= 1
+
+    parsed = map_ebpf_to_parsed_data(list(decoded))
+    graph = build_cascade_graph(parsed)
+    gap_nodes = [n for n in graph["nodes"] if n["data"].get("type") == "gap"]
+    assert len(gap_nodes) == 1
+    assert gap_nodes[0]["data"]["severity"] == 5.0
+    assert "after_gap_unknown_origin" in parsed["flags"]
+
+
+def test_trailing_tracetree_drop_lost_record():
+    """
+    Verify trailing LOST record with tgid=0, comm='tracetree-drop' (simulating loader
+    shutdown drop_stats per-CPU flush) decodes and maps cleanly to a gap node.
+    """
+    e_exec = encode_framed_event(
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            _header(TRACETREE_EVENT_EXEC, tgid=2002, start_time_ns=2_000_000, ts_ns=2_000_000),
+            {"filename": "/bin/sh", "argv": "sh", "retval": 0},
+        )
+    )
+    drop_hdr = {
+        "version": TRACETREE_EVENT_VERSION,
+        "flags": 0,
+        "cpu": 1,
+        "cgroup_id": 100,
+        "scope_id": 0,
+        "tgid": 0,
+        "tid": 0,
+        "ppid": 0,
+        "uid": 0,
+        "comm": "tracetree-drop",
+        "start_time_ns": 0,
+        "ts_ns": 2_500_000,
+    }
+    e_drop = encode_framed_event(
+        encode_event(
+            TRACETREE_EVENT_LOST,
+            drop_hdr,
+            {
+                "lost_count": 17,
+                "window_start_ns": 2_100_000,
+                "window_end_ns": 2_500_000,
+                "reason_code": TRACETREE_LOST_RESERVE_FAIL,
+            },
+        )
+    )
+
+    stats = {}
+    decoded = decode_stream([e_exec + e_drop], stats=stats, framed=True)
+    assert len(decoded) == 2
+    assert decoded[1]["comm"] == "tracetree-drop"
+    assert decoded[1]["tgid"] == 0
+
+    parsed = map_ebpf_to_parsed_data(list(decoded))
+    graph = build_cascade_graph(parsed)
+
+    gap_nodes = [n for n in graph["nodes"] if n["data"].get("type") == "gap"]
+    assert len(gap_nodes) == 1
+    assert gap_nodes[0]["data"]["label"] == "[GAP: 17 events lost (ringbuf_full)]"
+    assert gap_nodes[0]["data"]["severity"] == 5.0
+    gap_edges = [e for e in graph["edges"] if e["data"].get("label") == "telemetry_gap"]
+    assert len(gap_edges) == 1
+    assert gap_edges[0]["data"]["severity"] == 5.0

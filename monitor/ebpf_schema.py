@@ -9,7 +9,7 @@ Directly mirrors ebpf/events.h (Contract Version 1).
 import ctypes
 import ipaddress
 import socket
-from typing import List, Dict, Any, Union, Optional
+from typing import List, Dict, Any, Union, Optional, Set, Tuple
 from monitor.utils import BENIGN_BINARIES, is_sensitive_path
 
 # Contract Version
@@ -547,6 +547,26 @@ def map_ebpf_to_parsed_data(
                 first_exec_indices[ident] = idx
             exec_indices_by_ident.setdefault(ident, []).append(idx)
 
+    # Pass 1b: Propagate pre_exec provenance from pre_exec parents to un-execed
+    # fork children so their events (e.g., EXIT) stay isolated from workload stats.
+    pre_exec_unexeced_idents: Set[Tuple[int, int]] = set()
+    changed = True
+    while changed:
+        changed = False
+        for idx, evt in enumerate(decoded_events):
+            if evt.get("event_type") != TRACETREE_EVENT_FORK:
+                continue
+            p_ident = (evt.get("tgid", 0), evt.get("start_time_ns", 0))
+            p_is_pre_exec = (
+                (p_ident in first_exec_indices and idx < first_exec_indices[p_ident])
+                or (p_ident in pre_exec_unexeced_idents)
+            )
+            if p_is_pre_exec:
+                c_ident = (evt.get("child_tgid", 0), evt.get("child_start_time_ns", 0))
+                if c_ident not in first_exec_indices and c_ident not in pre_exec_unexeced_idents:
+                    pre_exec_unexeced_idents.add(c_ident)
+                    changed = True
+
     # Track process identities introduced prior to each event (via earlier FORK child or EXEC)
     known_identities: Set[Tuple[int, int]] = set()
 
@@ -562,19 +582,32 @@ def map_ebpf_to_parsed_data(
         sequence_id += 1
         tgid = evt["tgid"]
         start_time_ns = evt.get("start_time_ns", 0)
-        proc_key = get_proc_key(tgid, start_time_ns)
-        pid_str = proc_key
+        base_proc_key = get_proc_key(tgid, start_time_ns)
         evt_signature_tags: List[str] = []
 
-        # Phase attribution: events before the process identity's first EXEC are "pre_exec".
-        # Events at or after first EXEC are "post_exec". Process identities with no EXEC get "unknown".
+        # Phase attribution: events before the process identity's first EXEC (or on an
+        # un-execed child forked during pre_exec) are "pre_exec". Events at or after
+        # first EXEC are "post_exec". Other un-execed identities get "unknown".
         ident = (tgid, start_time_ns)
-        if ident not in first_exec_indices:
+        is_unexeced_pre_exec = ident in pre_exec_unexeced_idents
+        if is_unexeced_pre_exec:
+            phase = "pre_exec"
+        elif ident not in first_exec_indices:
             phase = "unknown"
         elif evt_idx < first_exec_indices[ident]:
             phase = "pre_exec"
         else:
             phase = "post_exec"
+
+        # Isolate pre-exec runtime-init activity onto <proc_key>#pre_exec so container runtime
+        # setup (e.g. runc:[2:INIT]) never pollutes post-exec workload node metadata.
+        # Un-execed fork children spawned in pre_exec keep base_proc_key (matching parent_map)
+        # with pre_exec_only=True and no exec_target.
+        pid_str = (
+            f"{base_proc_key}#pre_exec"
+            if (phase == "pre_exec" and not is_unexeced_pre_exec)
+            else base_proc_key
+        )
 
         ts_ns = evt.get("ts_ns", 0)
         relative_ms = ((ts_ns - first_ts_ns) / 1_000_000.0) if first_ts_ns > 0 else 0.0
@@ -582,15 +615,35 @@ def map_ebpf_to_parsed_data(
 
         # Initialize process record
         if pid_str not in processes:
-            processes[pid_str] = {
-                "pid": pid_str,
-                "command": evt.get("comm") or f"PID:{pid_str}",
-                "children": [],
-                "network": [],
-                "files": [],
-                "file_entries": [],
-                "syscall_counts": {},
-            }
+            if phase == "pre_exec" and not is_unexeced_pre_exec:
+                raw_comm = evt.get("comm") or f"PID:{base_proc_key}"
+                processes[pid_str] = {
+                    "pid": pid_str,
+                    "command": f"{raw_comm} (runtime-init)",
+                    "type": "runtime_init",
+                    "phase": "pre_exec",
+                    "exec_target": base_proc_key,
+                    "children": [],
+                    "network": [],
+                    "files": [],
+                    "file_entries": [],
+                    "syscall_counts": {},
+                }
+            else:
+                proc_entry: Dict[str, Any] = {
+                    "pid": pid_str,
+                    "command": evt.get("comm") or f"PID:{pid_str}",
+                    "type": "process",
+                    "children": [],
+                    "network": [],
+                    "files": [],
+                    "file_entries": [],
+                    "syscall_counts": {},
+                }
+                if is_unexeced_pre_exec:
+                    proc_entry["phase"] = "pre_exec"
+                    proc_entry["pre_exec_only"] = True
+                processes[pid_str] = proc_entry
         proc = processes[pid_str]
 
         evt_type = evt.get("event_type")
@@ -611,32 +664,66 @@ def map_ebpf_to_parsed_data(
         if evt_type == TRACETREE_EVENT_EXEC:
             known_identities.add(ident)
             target = evt.get("filename", "")
-            proc["command"] = target.split("/")[-1] if target else proc["command"]
-            is_benign = target in BENIGN_BINARIES or evt.get("retval", 0) < 0
-            if not is_benign and target:
+            argv_str = evt.get("argv", "")
+            argv_cmd = argv_str.split()[0] if argv_str else ""
+            if target:
+                proc["command"] = target.split("/")[-1]
+                name_unverified = False
+            else:
+                proc["command"] = argv_cmd or proc["command"]
+                name_unverified = True
+
+            is_benign = bool(target) and (target in BENIGN_BINARIES or evt.get("retval", 0) < 0)
+            if not is_benign:
                 severity = 7.0
-                suspicious_flags.append(f"Process {pid_str} spawned unexpected binary: {target}")
+                if target:
+                    suspicious_flags.append(f"Process {pid_str} spawned unexpected binary: {target}")
+                else:
+                    suspicious_flags.append("execve_filename_unreadable")
+                    evt_signature_tags.append("execve_filename_unreadable")
+
             details.update({
                 "retval": evt.get("retval", 0),
-                "argv": evt.get("argv", ""),
+                "argv": argv_str,
+                "benign": is_benign,
+                "execve_filename_unreadable": not bool(target),
+                "name_unverified": name_unverified,
+                "display_name_unverified": name_unverified,
             })
+            if not target:
+                details["flags"] = ["execve_filename_unreadable"]
 
         elif evt_type == TRACETREE_EVENT_OPENAT:
             raw_path = evt.get("path", "")
             dfd = evt.get("dfd", -100)
-            is_unresolved = (dfd != -100 and not raw_path.startswith("/"))
+            is_at_fdcwd_sensitive = (
+                dfd == -100
+                and not raw_path.startswith("/")
+                and is_sensitive_path(raw_path)
+            )
+            is_unresolved = not raw_path.startswith("/") and not is_at_fdcwd_sensitive
+            raw_sensitive = False
             if is_unresolved:
-                target = f"relative to fd {dfd}: {raw_path}"
+                target = (
+                    f"relative to cwd: {raw_path}"
+                    if dfd == -100
+                    else f"relative to fd {dfd}: {raw_path}"
+                )
                 sensitive = False
                 severity = 0.0
             else:
                 target = raw_path
-                sensitive = is_sensitive_path(target)
-                if sensitive:
-                    severity = 8.0
-                    suspicious_flags.append(
-                        f"Process {pid_str} attempted access to sensitive path: {target}"
-                    )
+                raw_sensitive = is_sensitive_path(target)
+                if phase == "pre_exec":
+                    sensitive = False
+                    severity = 0.0
+                else:
+                    sensitive = raw_sensitive
+                    if sensitive:
+                        severity = 8.0
+                        suspicious_flags.append(
+                            f"Process {pid_str} attempted access to sensitive path: {target}"
+                        )
 
             if target and target not in proc["files"]:
                 proc["files"].append(target)
@@ -659,12 +746,14 @@ def map_ebpf_to_parsed_data(
                 "retval": None,
                 "attempt": True,
             })
+            if phase == "pre_exec":
+                details["runtime_init_sensitive_match"] = raw_sensitive
 
         elif evt_type == TRACETREE_EVENT_CONNECT:
             target = evt.get("destination", "")
             if target and target not in proc["network"]:
                 proc["network"].append(target)
-            if target and target not in network_destinations:
+            if phase != "pre_exec" and target and target not in network_destinations:
                 network_destinations.append(target)
 
             addr_class = evt.get("addr_class", TRACETREE_ADDR_OTHER)
@@ -679,28 +768,34 @@ def map_ebpf_to_parsed_data(
                 or "169.254.169.254" in target
             )
 
+            is_suspicious_match = False
             if is_metadata:
                 category = "cloud_metadata"
-                risk_score = 10.0
-                severity = 10.0
-                suspicious_flags.append(
-                    f"Cloud metadata service access detected (attempt) in PID {pid_str}: {target}"
-                )
+                is_suspicious_match = True
+                if phase != "pre_exec":
+                    risk_score = 10.0
+                    severity = 10.0
+                    suspicious_flags.append(
+                        f"Cloud metadata service access detected (attempt) in PID {pid_str}: {target}"
+                    )
             elif addr_class == TRACETREE_ADDR_LOOPBACK:
                 category = "loopback"
             elif addr_class == TRACETREE_ADDR_PRIVATE:
                 category = "private"
             elif addr_class == TRACETREE_ADDR_PUBLIC:
                 category = "public"
-                risk_score = 5.0
-                severity = 5.0
                 port = evt.get("port", 0)
                 if port in SUSPICIOUS_PORTS:
-                    risk_score = 9.0
-                    severity = 9.0
-                    suspicious_flags.append(
-                        f"Process {pid_str} attempted connection to suspicious port: {port}"
-                    )
+                    is_suspicious_match = True
+                if phase != "pre_exec":
+                    risk_score = 5.0
+                    severity = 5.0
+                    if port in SUSPICIOUS_PORTS:
+                        risk_score = 9.0
+                        severity = 9.0
+                        suspicious_flags.append(
+                            f"Process {pid_str} attempted connection to suspicious port: {port}"
+                        )
             elif addr_class == TRACETREE_ADDR_UNIX:
                 category = "unix"
 
@@ -718,6 +813,8 @@ def map_ebpf_to_parsed_data(
                 "retval": None,
                 "attempt": True,
             })
+            if phase == "pre_exec":
+                details["runtime_init_suspicious_match"] = is_suspicious_match
 
         elif evt_type == TRACETREE_EVENT_FORK:
             child_tgid = evt.get("child_tgid", 0)
@@ -727,8 +824,9 @@ def map_ebpf_to_parsed_data(
             parent_map[child_key] = pid_str
             if child_key not in proc["children"]:
                 proc["children"].append(child_key)
+            child_ident = (child_tgid, child_start_time_ns)
             if child_key not in processes:
-                processes[child_key] = {
+                child_proc: Dict[str, Any] = {
                     "pid": child_key,
                     "command": "forked",
                     "type": "process",
@@ -737,7 +835,10 @@ def map_ebpf_to_parsed_data(
                     "files": [],
                     "syscall_counts": {},
                 }
-            child_ident = (child_tgid, child_start_time_ns)
+                if child_ident in pre_exec_unexeced_idents:
+                    child_proc["phase"] = "pre_exec"
+                    child_proc["pre_exec_only"] = True
+                processes[child_key] = child_proc
             known_identities.add(child_ident)
 
             # Check if child later has an EXEC in stream
@@ -752,7 +853,7 @@ def map_ebpf_to_parsed_data(
                 processes[child_key].setdefault("signature_tags", []).append(tag)
                 processes[child_key].setdefault("flags", []).append(tag)
 
-            severity = 0.5
+            severity = 0.0 if phase == "pre_exec" else 0.5
             details.update({
                 "child_tgid": child_tgid,
                 "child_tid": evt.get("child_tid", 0),
@@ -764,8 +865,11 @@ def map_ebpf_to_parsed_data(
 
         elif evt_type == TRACETREE_EVENT_PTRACE:
             target = f"target_pid={evt.get('target_pid')},req={evt.get('request')}"
-            severity = 9.0
-            suspicious_flags.append(f"ptrace syscall detected in PID {pid_str} — anti-analysis / code injection")
+            if phase == "pre_exec":
+                severity = 0.0
+            else:
+                severity = 9.0
+                suspicious_flags.append(f"ptrace syscall detected in PID {pid_str} — anti-analysis / code injection")
             details.update({
                 "request": evt.get("request", 0),
                 "target_pid": evt.get("target_pid", 0),
@@ -773,6 +877,8 @@ def map_ebpf_to_parsed_data(
                 "data": evt.get("data", 0),
                 "retval": evt.get("retval", 0),
             })
+            if phase == "pre_exec":
+                details["runtime_init_suspicious_match"] = True
 
         elif evt_type == TRACETREE_EVENT_EXIT:
             target = f"exit_code={evt.get('exit_code')}"
