@@ -466,7 +466,17 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
 
     task4 = progress.add_task(f"[yellow]Detecting {target}...", total=None)
     try:
-        is_malicious, confidence = detect_anomaly(graph_data, parsed_data)
+        if engine == "ebpf":
+            from ml.detector import detect_anomaly
+            from monitor.verdict import decide
+            is_mal, anom_conf = detect_anomaly(graph_data, parsed_data)
+            rf_p = anom_conf.ml_probability if hasattr(anom_conf, "ml_probability") else (float(anom_conf[1]) if isinstance(anom_conf, (tuple, list)) and len(anom_conf) > 1 and isinstance(anom_conf[1], (int, float)) else (float(anom_conf) if isinstance(anom_conf, (int, float)) else None))
+            verdict_obj = decide(parsed_data, graph_data.get("stats") if graph_data else {}, rf_probability=rf_p)
+            is_malicious = verdict_obj.is_malicious
+            confidence = verdict_obj
+        else:
+            # strace path unchanged
+            is_malicious, confidence = detect_anomaly(graph_data, parsed_data)
         progress.update(task4, description="[bold green]✔[/] [dim]Detection complete[/]")
     except Exception as e:
         progress.update(task4, description=f"[bold red]✖[/] [dim]ML failed: {e}[/]")
@@ -477,19 +487,29 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
     critical_yara = [m for m in yara_matches if m.get("severity") in ("critical", "high")]
     if critical_yara:
         is_malicious = True
-        from ml.detector import AnomalyVerdict
         current_risk = confidence.risk_score if hasattr(confidence, "risk_score") else float(confidence)
         current_reasons = list(confidence.reasons) if hasattr(confidence, "reasons") else []
         rule_names = ", ".join(m.get("rule_name", "UnknownRule") for m in critical_yara[:3])
         yara_reason = f"Static YARA Rule Triggered: {rule_names}"
         if yara_reason not in current_reasons:
             current_reasons.append(yara_reason)
-        confidence = AnomalyVerdict(
-            is_malicious=True,
-            risk_score=max(current_risk, 95.0),
-            ml_probability=confidence.ml_probability if hasattr(confidence, "ml_probability") else None,
-            reasons=current_reasons
-        )
+        if engine == "ebpf":
+            from monitor.verdict import ThreeStateVerdict, MALICIOUS
+            confidence = ThreeStateVerdict(
+                state=MALICIOUS,
+                evidence=getattr(confidence, "evidence", []),
+                reasons=current_reasons,
+                experimental_rf_probability=getattr(confidence, "ml_probability", None),
+                risk_score=max(current_risk, 95.0),
+            )
+        else:
+            from ml.detector import AnomalyVerdict
+            confidence = AnomalyVerdict(
+                is_malicious=True,
+                risk_score=max(current_risk, 95.0),
+                ml_probability=confidence.ml_probability if hasattr(confidence, "ml_probability") else None,
+                reasons=current_reasons
+            )
 
     return is_malicious, confidence, graph_data, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path
 
@@ -522,6 +542,7 @@ def analyze(
     controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
     engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
     loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
+    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Non-interactive run: exit non-zero on NEEDS_REVIEW or MALICIOUS.")] = False,
 ):
     """Run a behavioral cascade analysis on a suspicious target."""
     if engine not in ("strace", "ebpf"):
@@ -901,17 +922,41 @@ def analyze(
             )
 
         # ── Final Verdict ──
-        if is_malicious:
-            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
-            conf_style = "bold red"
-        else:
-            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
-            conf_style = "bold green"
+        if engine == "ebpf":
+            v_state = getattr(verdict, "state", "MALICIOUS" if is_malicious else "CLEAN")
+            if v_state == "MALICIOUS":
+                verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+                conf_style = "bold red"
+            elif v_state == "NEEDS_REVIEW":
+                verdict_text = Text("\n  NEEDS_REVIEW  \n", style="bold black on yellow", justify="center")
+                conf_style = "bold yellow"
+            else:
+                verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+                conf_style = "bold green"
 
-        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
-        if ml_probability is not None:
-            console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
-        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+            console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+
+            ev_items = getattr(verdict, "evidence", [])
+            if ev_items:
+                ev_ids = [getattr(e, "id", str(e)) for e in ev_items]
+                console.print(Align.center(Text(f"Hard Evidence IDs: {', '.join(ev_ids)}", style="bold red")))
+
+            if ml_probability is not None:
+                console.print(Align.center(Text(f"ML Model Probability (experimental): {ml_probability:.1f}%", style="cyan")))
+            console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+        else:
+            # strace path completely unchanged
+            if is_malicious:
+                verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+                conf_style = "bold red"
+            else:
+                verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+                conf_style = "bold green"
+
+            console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+            if ml_probability is not None:
+                console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
+            console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
         
         if reasons:
             reasons_str = "\n".join([f"[bold red]•[/] {r}" for r in reasons])
@@ -1091,6 +1136,15 @@ def analyze(
                 "confidence_score": risk_score,
                 "durationMs": 0
             })
+
+        if engine == "ebpf":
+            is_non_interactive = non_interactive or (not sys.stdout.isatty())
+            if is_non_interactive:
+                v_state = getattr(verdict, "state", "MALICIOUS" if is_malicious else "CLEAN")
+                if v_state == "MALICIOUS":
+                    raise typer.Exit(1)
+                elif v_state == "NEEDS_REVIEW":
+                    raise typer.Exit(2)
 
     if has_failure:
         raise typer.Exit(1)
@@ -1628,6 +1682,7 @@ def check(
     controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
     engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
     loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
+    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Non-interactive run: exit non-zero on NEEDS_REVIEW or MALICIOUS.")] = False,
 ):
     """
     Quick on-demand scan of a specific file or command.
@@ -1741,27 +1796,68 @@ def check(
 
         parsed = parse_strace_log(log_path)
     graph = build_cascade_graph(parsed)
-    verdict = detect_anomaly(graph, parsed)
-    is_malicious = verdict.is_malicious
-    risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
-    ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
-    reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
+    if engine == "ebpf":
+        from ml.detector import detect_anomaly
+        from monitor.verdict import decide
+        anom = detect_anomaly(graph, parsed)
+        rf_p = anom.ml_probability if hasattr(anom, "ml_probability") else (float(anom[1]) if isinstance(anom, (tuple, list)) and len(anom) > 1 and isinstance(anom[1], (int, float)) else (float(anom) if isinstance(anom, (int, float)) else None))
+        verdict = decide(
+            parsed,
+            graph.get("stats") if graph else {},
+            rf_probability=rf_p,
+        )
+        is_malicious = verdict.is_malicious
+        risk_score = float(verdict.risk_score)
+        ml_probability = verdict.ml_probability
+        reasons = list(verdict.reasons)
 
-    if is_malicious:
-        verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
-        conf_style = "bold red"
-        spider.set_state("warning")
+        v_state = verdict.state
+        if v_state == "MALICIOUS":
+            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+            conf_style = "bold red"
+            spider.set_state("warning")
+        elif v_state == "NEEDS_REVIEW":
+            verdict_text = Text("\n  NEEDS_REVIEW  \n", style="bold black on yellow", justify="center")
+            conf_style = "bold yellow"
+            spider.set_state("warning")
+        else:
+            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+            conf_style = "bold green"
+            spider.set_state("success")
+
+        _show_spider(console, spider, spider.state)
+        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+
+        if verdict.evidence:
+            ev_ids = [e.id for e in verdict.evidence]
+            console.print(Align.center(Text(f"Hard Evidence IDs: {', '.join(ev_ids)}", style="bold red")))
+
+        if ml_probability is not None:
+            console.print(Align.center(Text(f"ML Model Probability (experimental): {ml_probability:.1f}%", style="cyan")))
+        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
     else:
-        verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
-        conf_style = "bold green"
-        spider.set_state("success")
+        # strace path completely unchanged
+        verdict = detect_anomaly(graph, parsed)
+        is_malicious = verdict.is_malicious
+        risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
+        ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
+        reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
 
-    _show_spider(console, spider, spider.state)
+        if is_malicious:
+            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+            conf_style = "bold red"
+            spider.set_state("warning")
+        else:
+            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+            conf_style = "bold green"
+            spider.set_state("success")
 
-    console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
-    if ml_probability is not None:
-        console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
-    console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+        _show_spider(console, spider, spider.state)
+        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+        if ml_probability is not None:
+            console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
+        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+
     if reasons:
         reasons_str = "\n".join([f"[bold red]•[/] {r}" for r in reasons])
         print_panel_with_trim(console, reasons_str, title="[bold]Verdict Logic / Risk Explanations[/]", border_style="yellow")
@@ -1772,6 +1868,14 @@ def check(
         print_panel_with_trim(console, behaviors_str, title="[bold]Flagged Behaviors[/]", border_style="red")
 
     console.rule(style="dim")
+
+    if engine == "ebpf":
+        is_non_interactive = non_interactive or (not sys.stdout.isatty())
+        if is_non_interactive:
+            if v_state == "MALICIOUS":
+                raise typer.Exit(1)
+            elif v_state == "NEEDS_REVIEW":
+                raise typer.Exit(2)
 
 
 @app.command(name="install-hook")

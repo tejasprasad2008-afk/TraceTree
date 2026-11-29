@@ -751,13 +751,28 @@ def render_terminal_receipt(receipt: Dict[str, Any]) -> str:
     ]
 
     # Verdict block — prominent
-    if decision in ("SUSPICIOUS", "MALICIOUS"):
-        verdict_line = center(f"  *** {decision} ***  ")
+    dec_upper = decision.upper()
+    if dec_upper in ("SUSPICIOUS", "MALICIOUS", "NEEDS_REVIEW"):
+        verdict_line = center(f"  *** {dec_upper} ***  ")
     else:
-        verdict_line = center(f"  [ {decision} ]  ")
+        verdict_line = center(f"  [ {dec_upper} ]  ")
 
     lines += [
         verdict_line,
+    ]
+
+    if receipt.get("verdict", {}).get("evidence_ids"):
+        ev_str = ", ".join(receipt["verdict"]["evidence_ids"])
+        lines.append(row("  Evidence IDs", f"{ev_str}  "))
+
+    if (
+        receipt.get("sandbox", {}).get("mode") == "docker-ebpf"
+        and receipt.get("verdict", {}).get("experimental_rf_probability") is not None
+    ):
+        rf_p = receipt["verdict"]["experimental_rf_probability"]
+        lines.append(row("  RF Prob (experimental)", f"{rf_p:.1f}%  "))
+
+    lines += [
         row("  Confidence", f"{confidence * 100:.1f}%  "),
         row("  Review required", f"{'YES' if review else 'NO'}  "),
     ]
@@ -876,17 +891,42 @@ def build_behavior_receipt(
     reasons = list(getattr(verdict, "reasons", []))
     reason_str = reasons[0] if reasons else ("suspicious behavior flagged" if is_malicious else "no suspicious footprints flagged")
 
-    # Malicious/suspicious/clean tri-state: is_malicious alone only tells us the
-    # binary RF+severity verdict flipped, not how confident that flip is. Above
-    # MALICIOUS_RISK_THRESHOLD we surface "malicious" instead of downgrading
-    # high-confidence detections to "suspicious" (caution/yellow in the UI).
-    MALICIOUS_RISK_THRESHOLD = 75.0
-    if is_malicious and risk_score >= MALICIOUS_RISK_THRESHOLD:
-        decision = "malicious"
-    elif is_malicious:
-        decision = "suspicious"
+    evidence_ids: List[str] = []
+    rf_prob: Optional[float] = None
+
+    if engine == "ebpf":
+        # Three-state verdict driven by hard evidence
+        if hasattr(verdict, "state"):
+            decision = str(verdict.state).lower()  # "clean", "needs_review", "malicious"
+            evidence_items = getattr(verdict, "evidence", [])
+            evidence_ids = [getattr(e, "id", str(e)) for e in evidence_items]
+            rf_prob = getattr(
+                verdict,
+                "experimental_rf_probability",
+                getattr(verdict, "ml_probability", None),
+            )
+        else:
+            from monitor.verdict import decide
+            v3 = decide(
+                parsed_data,
+                graph_data.get("stats") if graph_data else {},
+                rf_probability=getattr(verdict, "ml_probability", None),
+            )
+            decision = v3.state.lower()
+            evidence_ids = [e.id for e in v3.evidence]
+            rf_prob = v3.experimental_rf_probability
+        review_req = decision in ("needs_review", "malicious")
     else:
-        decision = "clean"
+        # strace path completely unchanged
+        MALICIOUS_RISK_THRESHOLD = 75.0
+        if is_malicious and risk_score >= MALICIOUS_RISK_THRESHOLD:
+            decision = "malicious"
+        elif is_malicious:
+            decision = "suspicious"
+        else:
+            decision = "clean"
+        rf_prob = getattr(verdict, "ml_probability", None)
+        review_req = is_malicious or len(matched_sigs) > 0 or risk_score >= 50.0
     
     # 6. Build final schema
     net_policy = "controlled-network-sinkhole" if controlled_network else "blocked-after-fetch"
@@ -929,7 +969,8 @@ def build_behavior_receipt(
             "decision": decision,
             "confidence": round(risk_score / 100.0, 3),
             "reason": reason_str,
-            "review_required": is_malicious or len(matched_sigs) > 0 or risk_score >= 50.0
+            "review_required": review_req,
+            **({"evidence_ids": evidence_ids, "experimental_rf_probability": round(rf_prob, 2) if rf_prob is not None else None} if engine == "ebpf" else {})
         },
         "privacy": {
             "raw_syscalls_included": False,
