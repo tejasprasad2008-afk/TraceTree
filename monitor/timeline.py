@@ -179,23 +179,81 @@ def _check_rapid_file_enumeration(events: List[Dict[str, Any]]) -> List[Dict[str
     return matches
 
 
+def _get_spawn_binary(e: Dict[str, Any], pid_to_binary: Dict[str, str]) -> str:
+    """Resolve the executable binary associated with a spawn or execve event."""
+    target = str(e.get("target", "")).strip()
+    if target.startswith("/") and not target.startswith("/dev/") and not target.startswith("child_pid="):
+        return target
+
+    details = e.get("details", {})
+    if isinstance(details, dict):
+        if details.get("binary"):
+            return str(details["binary"])
+        child_tgid = str(details.get("child_tgid", "")).strip()
+        if child_tgid and child_tgid in pid_to_binary:
+            return pid_to_binary[child_tgid]
+
+    if "child_pid=" in target:
+        child_id = target.split("child_pid=")[-1].strip()
+        if child_id in pid_to_binary:
+            return pid_to_binary[child_id]
+        if "_" in child_id:
+            base_id = child_id.split("_")[0]
+            if base_id in pid_to_binary:
+                return pid_to_binary[base_id]
+
+    if e.get("type") == "execve" and target:
+        return target
+
+    pid_str = str(e.get("pid", "")).strip()
+    if pid_str and pid_str in pid_to_binary:
+        return pid_to_binary[pid_str]
+
+    return ""
+
+
 def _check_burst_process_spawn(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Detect: 5+ clone/execve within 2 seconds.
+    Detect burst process spawning:
+      - Old threshold: 5+ spawns within 2 seconds.
+      - New threshold: 15+ spawns within 2 seconds (generic flood / fork bomb), OR
+        5+ spawns within 2 seconds whose binaries are all outside BENIGN_BINARIES.
     Fork bombs, rapid process spawning for privilege escalation or resource exhaustion.
     """
     matches: List[Dict[str, Any]] = []
     window_ms = 2000.0
-    threshold = 5
+    flood_threshold = 15
+    suspicious_threshold = 5
+
+    # Index execve targets by process id to resolve binary for child spawns
+    pid_to_binary: Dict[str, str] = {}
+    for e in events:
+        if e.get("phase") == "pre_exec":
+            continue
+        if e.get("type") == "execve":
+            bin_path = str(e.get("target", "")).strip()
+            if bin_path:
+                pid_str = str(e.get("pid", "")).strip()
+                if pid_str:
+                    pid_to_binary[pid_str] = bin_path
+                    if "_" in pid_str:
+                        pid_to_binary[pid_str.split("_")[0]] = bin_path
 
     # Count each child spawn once (fork/clone/vfork), excluding pre_exec runtime-init.
-    # Counting both fork and execve double-counts every normal command invocation.
     spawn_events = [
         e for e in events
         if e.get("phase") != "pre_exec"
-        and e["type"] in ("clone", "fork", "vfork")
+        and e.get("type") in ("clone", "fork", "vfork")
     ]
-    if len(spawn_events) < threshold:
+    # If no fork/clone/vfork events exist in stream, fall back to execve events
+    if not spawn_events:
+        spawn_events = [
+            e for e in events
+            if e.get("phase") != "pre_exec"
+            and e.get("type") == "execve"
+        ]
+
+    if len(spawn_events) < suspicious_threshold:
         return matches
 
     for i, start_evt in enumerate(spawn_events):
@@ -206,7 +264,8 @@ def _check_burst_process_spawn(events: List[Dict[str, Any]]) -> List[Dict[str, A
                 break
             window_events.append(e)
 
-        if len(window_events) >= threshold:
+        # Condition 1: 15+ spawns within 2 seconds (generic flood / fork bomb)
+        if len(window_events) >= flood_threshold:
             end_time = window_events[-1].get("relative_ms", 0.0)
             matches.append(
                 {
@@ -217,6 +276,27 @@ def _check_burst_process_spawn(events: List[Dict[str, Any]]) -> List[Dict[str, A
                     "end_time_ms": round(end_time, 2),
                     "time_window_ms": round(end_time - start_time, 2),
                     "evidence_events": window_events,
+                }
+            )
+            break
+
+        # Condition 2: 5+ spawns within 2 seconds whose binaries are all outside BENIGN_BINARIES
+        non_benign_events = [
+            e for e in window_events
+            if _get_spawn_binary(e, pid_to_binary) not in BENIGN_BINARIES
+        ]
+        if len(non_benign_events) >= suspicious_threshold:
+            start_t = non_benign_events[0].get("relative_ms", 0.0)
+            end_t = non_benign_events[-1].get("relative_ms", 0.0)
+            matches.append(
+                {
+                    "pattern_name": "burst_process_spawn",
+                    "severity": 7,
+                    "description": f"{len(non_benign_events)} process spawns outside benign list within 2 seconds",
+                    "start_time_ms": round(start_t, 2),
+                    "end_time_ms": round(end_t, 2),
+                    "time_window_ms": round(end_t - start_t, 2),
+                    "evidence_events": non_benign_events,
                 }
             )
             break

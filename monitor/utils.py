@@ -4,30 +4,34 @@ from typing import Any, Dict, List, Set, FrozenSet, Tuple
 
 # --- Shared Constants ---
 
-BENIGN_BINARIES: FrozenSet[str] = frozenset([
-    "/usr/local/bin/pip", "/usr/bin/pip",
-    "/usr/local/bin/python", "/usr/bin/python",
-    "/usr/local/bin/python3", "/usr/bin/python3",
-    "/usr/bin/sh", "/usr/local/bin/sh",
-    "/bin/sh", "/bin/bash", "/usr/bin/bash",
-    "/usr/local/bin/npm", "/usr/bin/npm",
-    "/usr/local/bin/node", "/usr/bin/node",
-    "/usr/bin/ip", "/sbin/ip", "/usr/sbin/ip",
-    "/bin/ls", "/usr/bin/ls",
-    "/bin/id", "/usr/bin/id",
-    "/bin/echo", "/usr/bin/echo",
-    "/bin/cat", "/usr/bin/cat",
-    "/bin/sleep", "/usr/bin/sleep",
-    "/bin/env", "/usr/bin/env",
-    "/bin/true", "/usr/bin/true",
-    # pip calls these for platform fingerprinting (wheel tag selection)
-    "/usr/bin/uname", "/bin/uname", "/usr/local/bin/uname",
-    "/usr/sbin/uname", "/usr/local/sbin/uname", "/sbin/uname",
-    "/usr/bin/lsb_release", "/bin/lsb_release", "/usr/local/bin/lsb_release",
-    "/usr/sbin/lsb_release", "/usr/local/sbin/lsb_release", "/sbin/lsb_release",
-    "/usr/bin/timeout", "/bin/timeout", "timeout",
-    "/usr/bin/wine64", "/usr/local/bin/wine64", "wine64",
-])
+_STANDARD_COREUTILS_AND_SHELL_TOOLS: Tuple[str, ...] = (
+    "mkdir", "rm", "head", "tail", "sort", "ps", "df", "find",
+    "grep", "tar", "uname", "date", "env", "whoami", "id", "ls",
+    "cat", "sleep", "echo", "tee", "wc", "cut", "tr", "sed",
+    "awk", "bash", "sh", "ip",
+)
+
+BENIGN_BINARIES: FrozenSet[str] = frozenset(
+    [
+        "/usr/local/bin/pip", "/usr/bin/pip",
+        "/usr/local/bin/python", "/usr/bin/python",
+        "/usr/local/bin/python3", "/usr/bin/python3",
+        "/usr/local/bin/sh",
+        "/usr/local/bin/npm", "/usr/bin/npm",
+        "/usr/local/bin/node", "/usr/bin/node",
+        "/sbin/ip",
+        "/bin/true", "/usr/bin/true",
+        # pip calls these for platform fingerprinting (wheel tag selection)
+        "/usr/local/bin/uname", "/usr/local/sbin/uname", "/sbin/uname",
+        "/usr/bin/lsb_release", "/bin/lsb_release", "/usr/local/bin/lsb_release",
+        "/usr/sbin/lsb_release", "/usr/local/sbin/lsb_release", "/sbin/lsb_release",
+        "/usr/bin/timeout", "/bin/timeout", "timeout",
+        "/usr/bin/wine64", "/usr/local/bin/wine64", "wine64",
+    ]
+    + [f"/bin/{tool}" for tool in _STANDARD_COREUTILS_AND_SHELL_TOOLS]
+    + [f"/usr/bin/{tool}" for tool in _STANDARD_COREUTILS_AND_SHELL_TOOLS]
+    + [f"/usr/sbin/{tool}" for tool in _STANDARD_COREUTILS_AND_SHELL_TOOLS]
+)
 
 KNOWN_SAFE_NETWORKS: FrozenSet[str] = frozenset([
     "151.101.",        # PyPI CDN (Fastly)

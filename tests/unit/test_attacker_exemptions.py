@@ -186,3 +186,129 @@ def test_unreadable_filename_exec_plus_public_conn_can_produce_malicious():
     finally:
         clear_model_cache()
 
+
+def test_ten_command_benign_pipeline_not_flagged_for_burst_spawn():
+    """A 10-command pipeline of benign binaries within 2 seconds is not flagged for burst_process_spawn."""
+    from monitor.timeline import detect_temporal_patterns
+    from monitor.ebpf_schema import TRACETREE_EVENT_FORK
+
+    benign_cmds = [
+        "/bin/cat", "/usr/bin/grep", "/usr/bin/cut", "/usr/bin/head", "/usr/bin/tail",
+        "/usr/bin/sort", "/usr/bin/sed", "/usr/bin/awk", "/usr/bin/tr", "/usr/bin/wc"
+    ]
+    raw = []
+    events_simple = []
+    for i, bin_path in enumerate(benign_cmds):
+        child_tgid = 6000 + i
+        t_ms = float(i) * 50.0  # All 10 within 500 ms (< 2000 ms)
+        # Raw eBPF stream
+        raw.append(encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 5999, "tid": 5999, "ts_ns": int(t_ms * 1_000_000), "start_time_ns": 100, "comm": "bash"},
+            {"child_tgid": child_tgid, "child_tid": child_tgid, "child_start_time_ns": int(t_ms * 1_000_000) + 10},
+        ))
+        raw.append(encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": child_tgid, "tid": child_tgid, "ts_ns": int((t_ms + 10.0) * 1_000_000), "start_time_ns": int(t_ms * 1_000_000) + 10, "comm": bin_path.split("/")[-1]},
+            {"filename": bin_path, "argv": bin_path, "retval": 0},
+        ))
+        # Simple parsed event format
+        events_simple.append({
+            "type": "fork",
+            "target": f"child_pid={child_tgid}",
+            "relative_ms": t_ms,
+            "phase": "post_exec",
+        })
+        events_simple.append({
+            "type": "execve",
+            "target": bin_path,
+            "pid": str(child_tgid),
+            "relative_ms": t_ms + 10.0,
+            "phase": "post_exec",
+        })
+
+    # Test with simple parsed format
+    temps_simple = detect_temporal_patterns({"events": events_simple})
+    assert not any(t.get("pattern_name") == "burst_process_spawn" for t in temps_simple)
+
+    # Test with eBPF mapped data
+    parsed_ebpf = map_ebpf_to_parsed_data(raw)
+    temps_ebpf = detect_temporal_patterns(parsed_ebpf)
+    assert not any(t.get("pattern_name") == "burst_process_spawn" for t in temps_ebpf)
+
+
+def test_five_spawns_of_tmp_x_are_still_flagged_for_burst_spawn():
+    """5 spawns of /tmp/x within 2 seconds are outside BENIGN_BINARIES and must still trigger burst_process_spawn."""
+    from monitor.timeline import detect_temporal_patterns
+    from monitor.ebpf_schema import TRACETREE_EVENT_FORK
+
+    raw = []
+    events_simple = []
+    for i in range(5):
+        child_tgid = 7000 + i
+        t_ms = float(i) * 100.0  # 5 spawns within 400 ms (< 2000 ms)
+        # Raw eBPF stream
+        raw.append(encode_event(
+            TRACETREE_EVENT_FORK,
+            {"tgid": 6999, "tid": 6999, "ts_ns": int(t_ms * 1_000_000), "start_time_ns": 200, "comm": "bash"},
+            {"child_tgid": child_tgid, "child_tid": child_tgid, "child_start_time_ns": int(t_ms * 1_000_000) + 10},
+        ))
+        raw.append(encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": child_tgid, "tid": child_tgid, "ts_ns": int((t_ms + 10.0) * 1_000_000), "start_time_ns": int(t_ms * 1_000_000) + 10, "comm": "x"},
+            {"filename": "/tmp/x", "argv": "/tmp/x", "retval": 0},
+        ))
+        # Simple parsed event format
+        events_simple.append({
+            "type": "fork",
+            "target": f"child_pid={child_tgid}",
+            "relative_ms": t_ms,
+            "phase": "post_exec",
+        })
+        events_simple.append({
+            "type": "execve",
+            "target": "/tmp/x",
+            "pid": str(child_tgid),
+            "relative_ms": t_ms + 10.0,
+            "phase": "post_exec",
+        })
+
+    # Test with simple parsed format
+    temps_simple = detect_temporal_patterns({"events": events_simple})
+    assert any(t.get("pattern_name") == "burst_process_spawn" for t in temps_simple)
+
+    # Test with eBPF mapped data
+    parsed_ebpf = map_ebpf_to_parsed_data(raw)
+    temps_ebpf = detect_temporal_patterns(parsed_ebpf)
+    assert any(t.get("pattern_name") == "burst_process_spawn" for t in temps_ebpf)
+
+
+def test_tmp_bash_opening_etc_shadow_still_sensitive():
+    """A process named /tmp/bash opening /etc/shadow outside pre_exec is flagged sensitive with severity 8.0."""
+    raw = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 8001, "tid": 8001, "ts_ns": 1000, "start_time_ns": 300, "comm": "bash"},
+            {"filename": "/tmp/bash", "argv": "/tmp/bash", "retval": 0},
+        ),
+        encode_event(
+            TRACETREE_EVENT_OPENAT,
+            {"tgid": 8001, "tid": 8001, "ts_ns": 2000, "start_time_ns": 300, "comm": "bash"},
+            {"dfd": -100, "path": "/etc/shadow", "flags_raw": 0, "mode": 0, "retval": 0},
+        ),
+    ]
+    parsed = map_ebpf_to_parsed_data(raw)
+    open_evts = [e for e in parsed["events"] if e["type"] == "openat"]
+    assert len(open_evts) == 1
+    assert open_evts[0]["severity"] == 8.0
+    assert open_evts[0]["details"]["sensitive"] is True
+    assert any("/etc/shadow" in f for f in parsed["flags"])
+
+    graph = build_cascade_graph(parsed)
+    assert graph["stats"]["sensitive_file_count"] == 1
+    # /tmp/bash execve (7.0) + /etc/shadow openat (8.0) = 15.0 total
+    assert graph["stats"]["total_severity"] >= 15.0
+
+
+
+
