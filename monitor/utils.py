@@ -71,8 +71,8 @@ KNOWN_SAFE_NETWORKS: FrozenSet[str] = frozenset([
 # Literal substrings that are sensitive.
 # Case-sensitive matching is significantly faster in Python's regex engine.
 _SENSITIVE_LITERALS = (
-    "/etc/passwd",
     "/etc/shadow",
+    "/etc/sudoers",
     ".ssh/",
     ".aws/",
     ".kube/config",

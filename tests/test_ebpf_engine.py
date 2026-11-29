@@ -895,7 +895,7 @@ def test_pre_exec_runc_init_isolation_across_pipeline():
         encode_event(
             TRACETREE_EVENT_OPENAT,
             {"tgid": 155979, "tid": 155979, "start_time_ns": 5_000_000, "comm": "runc:[2:INIT]", "ts_ns": 100_000_000},
-            {"dfd": -100, "path": "/etc/passwd"},
+            {"dfd": -100, "path": "/etc/shadow"},
         ),
         encode_event(
             TRACETREE_EVENT_OPENAT,
@@ -939,7 +939,7 @@ def test_pre_exec_runc_init_isolation_across_pipeline():
     pre_proc = parsed["processes"]["155979#pre_exec"]
     assert pre_proc["type"] == "runtime_init"
     assert "runtime-init" in pre_proc["command"]
-    assert "/etc/passwd" in pre_proc["files"]
+    assert "/etc/shadow" in pre_proc["files"]
 
     sh_proc = parsed["processes"]["155979"]
     assert sh_proc["command"] == "sh"
@@ -948,7 +948,7 @@ def test_pre_exec_runc_init_isolation_across_pipeline():
     sigs = match_signatures(parsed, load_signatures())
     assert not any("passwd" in str(s).lower() for s in sigs)
 
-    # Also ensure pre_exec /etc/passwd + post_exec public connect does not fire credential_scan_then_exfil
+    # Also ensure pre_exec /etc/shadow + post_exec public connect does not fire credential_scan_then_exfil
     parsed_with_public_conn = map_ebpf_to_parsed_data(events_raw + [
         encode_event(
             TRACETREE_EVENT_CONNECT,
@@ -963,7 +963,7 @@ def test_pre_exec_runc_init_isolation_across_pipeline():
     raw_g = graph_data["raw_graph"]
     assert raw_g.nodes["155979#pre_exec"]["type"] == "runtime_init"
     assert raw_g["155979#pre_exec"]["155979"]["label"] == "runtime_init_exec"
-    assert raw_g["155979#pre_exec"]["file_/etc/passwd"]["severity"] == 0.0
+    assert raw_g["155979#pre_exec"]["file_/etc/shadow"]["severity"] == 0.0
     assert graph_data["stats"]["total_severity"] == 0.0
     assert graph_data["stats"]["max_severity"] == 0.0
     assert graph_data["stats"]["sensitive_file_count"] == 0
@@ -1018,7 +1018,7 @@ def test_openat_at_fdcwd_relative_paths_and_empty_path():
         encode_event(
             TRACETREE_EVENT_OPENAT,
             {"tgid": 2222, "start_time_ns": 1000, "comm": "app", "ts_ns": 1500},
-            {"dfd": -100, "path": "/etc/passwd"},
+            {"dfd": -100, "path": "/etc/shadow"},
         ),
     ]
 
@@ -1041,8 +1041,8 @@ def test_openat_at_fdcwd_relative_paths_and_empty_path():
         assert nodes_by_id[expected_id]["label"] == expected_label
         assert "relative_unresolved" in nodes_by_id[expected_id]["signature_tags"]
 
-    assert "file_/etc/passwd" in nodes_by_id
-    assert nodes_by_id["file_/etc/passwd"]["severity"] == 8.0
+    assert "file_/etc/shadow" in nodes_by_id
+    assert nodes_by_id["file_/etc/shadow"]["severity"] == 8.0
     assert graph_data["stats"]["file_read_count"] == 1
     assert graph_data["stats"]["sensitive_file_count"] == 1
     assert graph_data["stats"]["total_severity"] == 8.0
@@ -1198,7 +1198,7 @@ def test_pre_exec_ml_feature_and_verdict_parity_with_and_without_runc_init():
         encode_event(
             TRACETREE_EVENT_OPENAT,
             {"tgid": 4444, "tid": 4444, "start_time_ns": 9_000_000, "comm": "runc:[2:INIT]", "ts_ns": 199_000_000},
-            {"dfd": -100, "path": "/etc/passwd"},
+            {"dfd": -100, "path": "/etc/shadow"},
         ),
         encode_event(
             TRACETREE_EVENT_OPENAT,

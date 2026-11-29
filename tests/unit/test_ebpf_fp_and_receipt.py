@@ -71,12 +71,12 @@ def test_passwd_plus_nscd_unix_socket_does_not_trigger_credential_theft():
 
 
 def test_passwd_plus_public_connect_still_triggers_credential_theft():
-    """False-negative check: /etc/passwd + public IP connect must still fire credential theft."""
+    """False-negative check: /etc/shadow + public IP connect must still fire credential theft."""
     parsed_malicious = {
         "events": [
             {
                 "type": "openat",
-                "target": "/etc/passwd",
+                "target": "/etc/shadow",
                 "relative_ms": 10.0,
                 "phase": "post_exec",
                 "details": {"sensitive": True},
@@ -90,7 +90,7 @@ def test_passwd_plus_public_connect_still_triggers_credential_theft():
             },
         ],
         "processes": {
-            "101": {"command": "/usr/bin/curl", "files": ["/etc/passwd"], "network": ["93.184.216.34:443"]}
+            "101": {"command": "/usr/bin/curl", "files": ["/etc/shadow"], "network": ["93.184.216.34:443"]}
         },
         "network_destinations": ["93.184.216.34:443"],
     }
@@ -210,7 +210,7 @@ def test_burst_process_spawn_does_not_double_count_fork_and_execve():
 
 
 def test_passwd_read_flagged_regardless_of_process_name():
-    """id, cat and a binary named /tmp/bash each opening /etc/passwd read-only outside pre_exec must all score 8.0.
+    """id, cat and a binary named /tmp/bash each opening /etc/passwd read-only outside pre_exec must score 1.0.
 
     Keep a pre_exec case asserting the open is not scored.
     """
@@ -221,7 +221,7 @@ def test_passwd_read_flagged_regardless_of_process_name():
         map_ebpf_to_parsed_data,
     )
 
-    # 1. id opening /etc/passwd outside pre_exec
+    # 1. id opening /etc/passwd outside pre_exec -> scores 1.0, not sensitive
     events_id = [
         encode_event(
             TRACETREE_EVENT_EXEC,
@@ -236,11 +236,12 @@ def test_passwd_read_flagged_regardless_of_process_name():
     ]
     parsed_id = map_ebpf_to_parsed_data(events_id)
     open_id = [e for e in parsed_id["events"] if e["type"] == "openat"][0]
-    assert open_id["severity"] == 8.0
-    assert open_id["details"]["sensitive"] is True
-    assert any("/etc/passwd" in f for f in parsed_id["flags"])
+    assert open_id["severity"] == 1.0
+    assert open_id["details"]["sensitive"] is False
+    assert not any("/etc/passwd" in f for f in parsed_id["flags"])
+    assert parsed_id["total_severity_score"] == 1.0
 
-    # 2. cat opening /etc/passwd outside pre_exec
+    # 2. cat opening /etc/passwd outside pre_exec -> scores 1.0, not sensitive
     events_cat = [
         encode_event(
             TRACETREE_EVENT_EXEC,
@@ -255,11 +256,12 @@ def test_passwd_read_flagged_regardless_of_process_name():
     ]
     parsed_cat = map_ebpf_to_parsed_data(events_cat)
     open_cat = [e for e in parsed_cat["events"] if e["type"] == "openat"][0]
-    assert open_cat["severity"] == 8.0
-    assert open_cat["details"]["sensitive"] is True
-    assert any("/etc/passwd" in f for f in parsed_cat["flags"])
+    assert open_cat["severity"] == 1.0
+    assert open_cat["details"]["sensitive"] is False
+    assert not any("/etc/passwd" in f for f in parsed_cat["flags"])
+    assert parsed_cat["total_severity_score"] == 1.0
 
-    # 3. binary named /tmp/bash opening /etc/passwd outside pre_exec
+    # 3. binary named /tmp/bash opening /etc/passwd outside pre_exec -> scores 1.0, not sensitive
     events_tmp_bash = [
         encode_event(
             TRACETREE_EVENT_EXEC,
@@ -274,11 +276,13 @@ def test_passwd_read_flagged_regardless_of_process_name():
     ]
     parsed_tmp_bash = map_ebpf_to_parsed_data(events_tmp_bash)
     open_tmp_bash = [e for e in parsed_tmp_bash["events"] if e["type"] == "openat"][0]
-    assert open_tmp_bash["severity"] == 8.0
-    assert open_tmp_bash["details"]["sensitive"] is True
-    assert any("/etc/passwd" in f for f in parsed_tmp_bash["flags"])
+    assert open_tmp_bash["severity"] == 1.0
+    assert open_tmp_bash["details"]["sensitive"] is False
+    assert not any("/etc/passwd" in f for f in parsed_tmp_bash["flags"])
+    # /tmp/bash itself is unexpected binary (7.0) + /etc/passwd (1.0) = 8.0 total
+    assert parsed_tmp_bash["total_severity_score"] == 8.0
 
-    # 4. pre_exec case: /etc/passwd open before EXEC is not scored
+    # 4. pre_exec case: /etc/passwd open before EXEC is not scored (0.0)
     events_pre_exec = [
         encode_event(
             TRACETREE_EVENT_OPENAT,

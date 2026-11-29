@@ -273,7 +273,7 @@ def test_fe2_openat_sys_enter_attempt_semantics_and_file_node(
         {
             "event_type": TRACETREE_EVENT_OPENAT,
             "header": {"tgid": 1105, "tid": 1105, "ts_ns": 2000, "start_time_ns": 5, "comm": "sh"},
-            "payload": {"dfd": -100, "path": "/etc/passwd", "flags": 0, "mode": 0, "retval": 0},
+            "payload": {"dfd": -100, "path": "/etc/shadow", "flags": 0, "mode": 0, "retval": 0},
         },
     ]
     eng, parsed = _run_shim_engine(monkeypatch, shim_loader_path, events)
@@ -797,7 +797,7 @@ def test_fe7_build_cascade_graph_cytoscape_and_stats_contract() -> None:
         encode_event(
             TRACETREE_EVENT_OPENAT,
             {"tgid": 6001, "tid": 6001, "ts_ns": 2000, "start_time_ns": 1, "comm": "sh"},
-            {"dfd": -100, "path": "/etc/passwd", "flags": 0, "mode": 0},
+            {"dfd": -100, "path": "/etc/shadow", "flags": 0, "mode": 0},
         ),
     ]
     parsed = map_ebpf_to_parsed_data(raw)
@@ -929,7 +929,7 @@ def test_fe7_parity_comparator_calculates_recall_and_deltas() -> None:
         "parent_map": {},
         "events": [
             {"pid": "10", "type": "execve", "target": "/bin/echo", "severity": 0.0, "details": {}},
-            {"pid": "10", "type": "openat", "target": "/etc/passwd", "severity": 8.0, "details": {"sensitive": True}},
+            {"pid": "10", "type": "openat", "target": "/etc/shadow", "severity": 8.0, "details": {"sensitive": True}},
         ],
         "flags": [],
         "network_destinations": [{"ip": "127.0.0.1", "port": "8080", "category": "suspicious"}],
@@ -944,7 +944,7 @@ def test_fe7_parity_comparator_calculates_recall_and_deltas() -> None:
         encode_event(
             TRACETREE_EVENT_OPENAT,
             {"tgid": 20, "tid": 20, "ts_ns": 2000, "start_time_ns": 1, "comm": "echo"},
-            {"dfd": -100, "path": "/etc/passwd", "flags": 0, "mode": 0},
+            {"dfd": -100, "path": "/etc/shadow", "flags": 0, "mode": 0},
         ),
         encode_event(
             TRACETREE_EVENT_CONNECT,

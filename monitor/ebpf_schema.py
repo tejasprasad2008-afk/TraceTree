@@ -724,6 +724,9 @@ def map_ebpf_to_parsed_data(
                         suspicious_flags.append(
                             f"Process {pid_str} attempted access to sensitive path: {target}"
                         )
+                    elif target == "/etc/passwd" or raw_path == "/etc/passwd":
+                        sensitive = False
+                        severity = 1.0
 
             if target and target not in proc["files"]:
                 proc["files"].append(target)
