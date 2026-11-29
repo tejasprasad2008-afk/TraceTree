@@ -7,6 +7,24 @@ from monitor.ai_analyzer import ensure_ollama_and_model
 from monitor.ai_analyzer import get_file_context
 from pathlib import Path
 
+
+@pytest.fixture(autouse=True)
+def _isolate_ollama_provider_env(monkeypatch):
+    """Ensure host API keys or .env files do not divert Ollama-focused unit tests."""
+    for env_key in (
+        "LLM_PROVIDER",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OLLAMA_HOST",
+        "OLLAMA_BASE_URL",
+        "OPENROUTER_BASE_URL",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setattr("monitor.ai_analyzer.load_env_values", lambda: {})
+
 @patch("shutil.which")
 def test_is_ollama_installed(mock_which):
     # Case 1: Ollama is installed
