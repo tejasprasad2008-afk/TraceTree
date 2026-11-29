@@ -5,8 +5,13 @@ Tests verifying Option A implementation:
 - two /etc/passwd reads alone do not cross the 15.0 threshold
 - an execve with empty filename and argv[0]="id" is not benign and carries the unreadable flag
 """
+import socket
+
 from graph.builder import build_cascade_graph
+from ml.detector import clear_model_cache, detect_anomaly
 from monitor.ebpf_schema import (
+    TRACETREE_ADDR_PUBLIC,
+    TRACETREE_EVENT_CONNECT,
     TRACETREE_EVENT_EXEC,
     TRACETREE_EVENT_OPENAT,
     encode_event,
@@ -102,7 +107,7 @@ def test_two_etc_passwd_reads_alone_do_not_cross_15_threshold():
 
 
 def test_execve_empty_filename_argv_id_not_benign_and_carries_flag():
-    """An execve with empty filename and argv[0]='id' is not benign and carries the new flag."""
+    """An execve with empty filename and argv[0]='id' is not benign, carries the unreadable flag, and scores 1.0."""
     raw = [
         encode_event(
             TRACETREE_EVENT_EXEC,
@@ -117,6 +122,67 @@ def test_execve_empty_filename_argv_id_not_benign_and_carries_flag():
     assert evt["details"]["benign"] is False
     assert evt["details"]["execve_filename_unreadable"] is True
     assert evt["details"]["name_unverified"] is True
+    assert evt["severity"] == 1.0
+    assert parsed["total_severity_score"] == 1.0
     assert "execve_filename_unreadable" in parsed["flags"]
     assert "execve_filename_unreadable" in evt["details"]["flags"]
     assert parsed["processes"][evt["pid"]]["command"] == "id"
+
+
+def test_unreadable_filename_exec_alone_does_not_set_concrete_evidence_or_malicious():
+    """One unreadable-filename execve alone cannot produce a malicious verdict or severity boost."""
+    raw = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 5030, "tid": 5030, "ts_ns": 1000, "start_time_ns": 40, "comm": "id"},
+            {"filename": "", "argv": "id -u", "retval": 0},
+        ),
+    ]
+    parsed = map_ebpf_to_parsed_data(raw)
+    assert parsed["events"][0]["severity"] == 1.0
+    graph = build_cascade_graph(parsed)
+    try:
+        clear_model_cache()
+        verdict = detect_anomaly(graph, parsed)
+        assert verdict.is_malicious is False
+        assert not any("severity boost" in r for r in verdict.reasons)
+        assert not any("flipped to malicious" in r for r in verdict.reasons)
+    finally:
+        clear_model_cache()
+
+
+def test_unreadable_filename_exec_plus_public_conn_can_produce_malicious():
+    """An unreadable-filename execve plus public connections still can produce a malicious verdict."""
+    ports = [4444, 4445, 5555, 1337]
+    raw = [
+        encode_event(
+            TRACETREE_EVENT_EXEC,
+            {"tgid": 5040, "tid": 5040, "ts_ns": 1000, "start_time_ns": 50, "comm": "dropper"},
+            {"filename": "", "argv": "dropper", "retval": 0},
+        ),
+    ]
+    for idx, p in enumerate(ports):
+        raw.append(encode_event(
+            TRACETREE_EVENT_CONNECT,
+            {"tgid": 5040, "tid": 5040, "ts_ns": 1100 + idx * 10, "start_time_ns": 50, "comm": "dropper"},
+            {
+                "fd": 3 + idx,
+                "family": socket.AF_INET,
+                "port": p,
+                "addr_class": TRACETREE_ADDR_PUBLIC,
+                "destination": f"93.184.216.34:{p}",
+                "addr_bytes": list(socket.inet_aton("93.184.216.34")) + [0] * 12,
+                "retval": 0,
+            },
+        ))
+    parsed = map_ebpf_to_parsed_data(raw)
+    assert parsed["events"][0]["severity"] == 1.0
+    graph = build_cascade_graph(parsed)
+    try:
+        clear_model_cache()
+        verdict = detect_anomaly(graph, parsed)
+        assert verdict.is_malicious is True
+        assert any("Critical syscall severity boost" in r for r in verdict.reasons)
+    finally:
+        clear_model_cache()
+

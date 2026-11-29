@@ -445,7 +445,8 @@ def detect_anomaly(
     sensitive_files = stats.get("sensitive_file_count", 0)
     suspicious_nets = stats.get("suspicious_network_count", 0)
     temporal_patterns = stats.get("temporal_pattern_count", 0)
-    concrete_evidence_count = len(parser_flags) + signature_matches
+    concrete_flags = [f for f in parser_flags if f != "execve_filename_unreadable"]
+    concrete_evidence_count = len(concrete_flags) + signature_matches
 
     is_malicious, risk_score, reasons = _severity_adjusted_confidence(
         is_malicious,

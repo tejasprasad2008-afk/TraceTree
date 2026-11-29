@@ -675,10 +675,11 @@ def map_ebpf_to_parsed_data(
 
             is_benign = bool(target) and (target in BENIGN_BINARIES or evt.get("retval", 0) < 0)
             if not is_benign:
-                severity = 7.0
                 if target:
+                    severity = 7.0
                     suspicious_flags.append(f"Process {pid_str} spawned unexpected binary: {target}")
                 else:
+                    severity = 1.0
                     suspicious_flags.append("execve_filename_unreadable")
                     evt_signature_tags.append("execve_filename_unreadable")
 
