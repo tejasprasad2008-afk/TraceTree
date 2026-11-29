@@ -13,7 +13,7 @@ Usage:
 
 from typing import List, Dict, Any
 
-from monitor.utils import BENIGN_BINARIES, KNOWN_SAFE_NETWORKS, is_sensitive_path
+from monitor.utils import BENIGN_BINARIES, KNOWN_SAFE_NETWORKS, is_external_connect, is_sensitive_path
 
 # --------------------------------------------------------------------------- #
 #  Temporal pattern definitions
@@ -37,12 +37,8 @@ def _is_sensitive_file(target: str) -> bool:
 
 
 def _is_external_connect(event: Dict[str, Any]) -> bool:
-    """Check if a connect event goes to an external (non-registry) destination."""
-    if event.get("type") != "connect":
-        return False
-    target = event.get("target", "")
-    ip = target.split(":")[0] if ":" in target else target
-    return not any(ip.startswith(p) for p in KNOWN_SAFE_NETWORKS)
+    """Check if a connect event goes to an external (non-local, non-registry) destination."""
+    return is_external_connect(event)
 
 
 def _is_shell_execve(target: str) -> bool:
@@ -87,6 +83,8 @@ def _check_credential_scan_then_exfil(
     window_ms = 5000.0
 
     for i, e_read in enumerate(events):
+        if e_read.get("phase") == "pre_exec":
+            continue
         if e_read["type"] not in ("openat", "read", "write"):
             continue
         if not _is_sensitive_file(e_read.get("target", "")):
@@ -97,6 +95,8 @@ def _check_credential_scan_then_exfil(
         for e_conn in events[i + 1 :]:
             if e_conn.get("relative_ms", 0.0) - read_time > window_ms:
                 break  # Past the window
+            if e_conn.get("phase") == "pre_exec":
+                continue
             if _is_external_connect(e_conn):
                 matches.append(
                     {
@@ -116,16 +116,34 @@ def _check_credential_scan_then_exfil(
     return matches
 
 
+_RUNTIME_LOADER_PREFIXES = (
+    "/etc/ld.so.",
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/usr/share/locale/",
+    "/dev/null",
+    "/proc/filesystems",
+)
+
+
 def _check_rapid_file_enumeration(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Detect: 10+ openat calls within 1 second.
+    Detect: 50+ non-loader openat/read calls within 1 second.
     This is typical scanning behavior — malware probing for credentials/configs.
+    Excludes pre_exec runtime-init events and standard dynamic-linker/locale loads.
     """
     matches: List[Dict[str, Any]] = []
     window_ms = 1000.0
     threshold = 50  # pip reads 300+ stdlib files; 10 caused constant false positives
 
-    openat_events = [e for e in events if e["type"] in ("openat", "read")]
+    openat_events = [
+        e for e in events
+        if e["type"] in ("openat", "read")
+        and e.get("phase") != "pre_exec"
+        and not str(e.get("target", "")).startswith(_RUNTIME_LOADER_PREFIXES)
+    ]
     if len(openat_events) < threshold:
         return matches
 
@@ -170,11 +188,12 @@ def _check_burst_process_spawn(events: List[Dict[str, Any]]) -> List[Dict[str, A
     window_ms = 2000.0
     threshold = 5
 
-    # Exclude benign execve (e.g. pip's PATH-search attempts for uname/lsb_release)
+    # Count each child spawn once (fork/clone/vfork), excluding pre_exec runtime-init.
+    # Counting both fork and execve double-counts every normal command invocation.
     spawn_events = [
         e for e in events
-        if e["type"] in ("clone", "fork", "vfork")
-        or (e["type"] == "execve" and not e.get("details", {}).get("benign"))
+        if e.get("phase") != "pre_exec"
+        and e["type"] in ("clone", "fork", "vfork")
     ]
     if len(spawn_events) < threshold:
         return matches
@@ -326,7 +345,10 @@ def detect_temporal_patterns(parsed_data: Dict[str, Any]) -> List[Dict[str, Any]
           - time_window_ms: float
           - evidence_events: List[Dict]
     """
-    events = parsed_data.get("events", [])
+    events = [
+        e for e in parsed_data.get("events", [])
+        if e.get("phase") != "pre_exec"
+    ]
     if not events:
         return []
 

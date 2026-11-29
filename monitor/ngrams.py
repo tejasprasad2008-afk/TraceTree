@@ -115,6 +115,68 @@ _SYSCALL_CATEGORY_MAP = {
 MAX_STRACE_LINES = 500000
 
 
+def _compute_ngram_stats(
+    categories: List[str],
+    n: int = 3,
+    max_ngrams: int = 500,
+) -> Dict[str, Any]:
+    """Build n-gram frequency dict and SHA-256 fingerprint from normalized syscall categories."""
+    if not categories:
+        return {
+            "ngrams": {},
+            "categories": [],
+            "total_syscalls": 0,
+            "unique_ngrams": 0,
+            "top_ngrams": [],
+            "fingerprint": "",
+        }
+
+    ngram_counts: Counter = Counter()
+    for i in range(len(categories) - n + 1):
+        ngram = tuple(categories[i : i + n])
+        ngram_counts[ngram] += 1
+
+    total_syscalls = len(categories)
+    unique_ngrams = len(ngram_counts)
+    top_ngrams = ngram_counts.most_common(max_ngrams)
+
+    fingerprint_input = "|".join(
+        f"{','.join(ng)}:{cnt}" for ng, cnt in ngram_counts.most_common(50)
+    )
+    fingerprint = hashlib.sha256(fingerprint_input.encode()).hexdigest()
+
+    ngrams_serializable = {",".join(ng): cnt for ng, cnt in ngram_counts.items()}
+
+    return {
+        "ngrams": ngrams_serializable,
+        "categories": categories,
+        "total_syscalls": total_syscalls,
+        "unique_ngrams": unique_ngrams,
+        "top_ngrams": [(",".join(ng), cnt) for ng, cnt in top_ngrams],
+        "fingerprint": fingerprint,
+    }
+
+
+def extract_ngrams_from_events(
+    events: List[Dict[str, Any]],
+    n: int = 3,
+    max_ngrams: int = 500,
+) -> Dict[str, Any]:
+    """
+    Extract syscall n-grams directly from parsed eBPF/normalized event dicts.
+    Skips pre-exec runtime-init events and telemetry loss ('lost') markers.
+    """
+    categories: List[str] = []
+    for evt in events:
+        if evt.get("phase") == "pre_exec":
+            continue
+        evt_type = str(evt.get("type", "")).strip()
+        if not evt_type or evt_type == "lost":
+            continue
+        categories.append(_SYSCALL_CATEGORY_MAP.get(evt_type, evt_type))
+    return _compute_ngram_stats(categories, n=n, max_ngrams=max_ngrams)
+
+
 def extract_ngrams(
     log_path: str,
     n: int = 3,
@@ -137,47 +199,8 @@ def extract_ngrams(
           - top_ngrams: list of (ngram, count) tuples, sorted by frequency
           - fingerprint: SHA-256 hash string of the top-50 n-grams (for comparison)
     """
-
     categories = _parse_syscall_categories(log_path)
-    if not categories:
-        return {
-            "ngrams": {},
-            "categories": [],
-            "total_syscalls": 0,
-            "unique_ngrams": 0,
-            "top_ngrams": [],
-            "fingerprint": "",
-        }
-
-    # Generate n-grams
-    ngram_counts = Counter()
-    for i in range(len(categories) - n + 1):
-        ngram = tuple(categories[i : i + n])
-        ngram_counts[ngram] += 1
-
-    total_syscalls = len(categories)
-    unique_ngrams = len(ngram_counts)
-
-    # Get top n-grams (capped)
-    top_ngrams = ngram_counts.most_common(max_ngrams)
-
-    # Create a deterministic fingerprint from the top 50 n-grams
-    fingerprint_input = "|".join(
-        f"{','.join(ng)}:{cnt}" for ng, cnt in ngram_counts.most_common(50)
-    )
-    fingerprint = hashlib.sha256(fingerprint_input.encode()).hexdigest()  # full 64-char SHA-256
-
-    # Convert tuple keys to string for JSON serialization
-    ngrams_serializable = {",".join(ng): cnt for ng, cnt in ngram_counts.items()}
-
-    return {
-        "ngrams": ngrams_serializable,
-        "categories": categories,
-        "total_syscalls": total_syscalls,
-        "unique_ngrams": unique_ngrams,
-        "top_ngrams": [(",".join(ng), cnt) for ng, cnt in top_ngrams],
-        "fingerprint": fingerprint,
-    }
+    return _compute_ngram_stats(categories, n=n, max_ngrams=max_ngrams)
 
 
 def _parse_syscall_categories(log_path: str) -> List[str]:

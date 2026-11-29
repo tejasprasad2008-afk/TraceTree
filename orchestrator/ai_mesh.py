@@ -738,8 +738,8 @@ def render_terminal_receipt(receipt: Dict[str, Any]) -> str:
     lines += [
         SEP,
         center("— ARTIFACTS —"),
-        f"  strace_sha256:",
-        f"    {artifacts.get('strace_log_sha256', 'N/A')[:WIDTH - 4]}",
+        f"  {'ebpf_sha256' if sandbox.get('mode') == 'docker-ebpf' else 'strace_sha256'}:",
+        f"    {(artifacts.get('trace_log_sha256') or artifacts.get('strace_log_sha256', 'N/A'))[:WIDTH - 4]}",
         f"  graph_sha256:",
         f"    {artifacts.get('graph_sha256', 'N/A')[:WIDTH - 4]}",
         SEP,
@@ -785,6 +785,7 @@ def build_behavior_receipt(
     yara_matches: List[Dict[str, Any]],
     log_path: Optional[str] = None,
     controlled_network: bool = False,
+    engine: str = "strace",
 ) -> Dict[str, Any]:
     """
     Builds a standardized behavior receipt dict conforming to
@@ -857,7 +858,7 @@ def build_behavior_receipt(
     if file_write_count == 0 and events:
         file_write_count = sum(1 for e in events if e.get("type") == "write" or (e.get("type") == "open" and "write" in str(e.get("details", {}).get("flags", ""))))
 
-    external_connect = stats.get("network_conn_count", 0)
+    external_connect = stats.get("external_network_conn_count", stats.get("network_conn_count", 0))
     sensitive_read = stats.get("sensitive_file_count", 0)
 
     # 4. Matched signatures
@@ -889,7 +890,16 @@ def build_behavior_receipt(
     
     # 6. Build final schema
     net_policy = "controlled-network-sinkhole" if controlled_network else "blocked-after-fetch"
-    
+    sandbox_mode = f"docker-{engine}" if engine else "docker-strace"
+    artifacts_block = {
+        "strace_log_sha256": strace_hash,
+        "trace_log_sha256": strace_hash,
+        "graph_sha256": graph_hash,
+        "sarif_sha256": "",
+    }
+    if engine == "ebpf":
+        artifacts_block["ebpf_log_sha256"] = strace_hash
+
     receipt = {
         "schema": "tracetree.behavior_receipt.v1",
         "run_id": f"tracetree-{_uuid.uuid4()}",
@@ -901,16 +911,12 @@ def build_behavior_receipt(
             "artifact_sha256": target_sha
         },
         "sandbox": {
-            "mode": "docker-strace",
+            "mode": sandbox_mode,
             "network_policy": net_policy,
             "timeout_seconds": 30,
             "image_digest": "mock:container-digest-not-resolved"  # placeholder — resolve real digest at build time
         },
-        "artifacts": {
-            "strace_log_sha256": strace_hash,
-            "graph_sha256": graph_hash,
-            "sarif_sha256": ""
-        },
+        "artifacts": artifacts_block,
         "observed_behavior": {
             "process_count": process_count,
             "file_write_count": file_write_count,

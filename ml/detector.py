@@ -56,13 +56,14 @@ def map_features(graph_data: Dict[str, Any], parsed_data: Dict[str, Any]) -> lis
         temporal_count = parsed_stats["temporal_pattern_count"]
 
     execve_count = sum(
-        1 for evt in parsed_data.get("events", []) if evt.get("type") == "execve"
+        1 for evt in parsed_data.get("events", [])
+        if evt.get("type") == "execve" and evt.get("phase") != "pre_exec"
     )
 
     return [
         stats.get("node_count", 0),
         stats.get("edge_count", 0),
-        stats.get("network_conn_count", 0),
+        stats.get("external_network_conn_count", stats.get("network_conn_count", 0)),
         stats.get("file_read_count", 0),
         execve_count,
         stats.get("total_severity", 0.0),
@@ -115,10 +116,18 @@ def safe_load_model(filepath: Path):
     Safely load a model file using skops.io.
     Inspects type information in the schema first and rejects any forbidden types.
     """
-    
-    # 1. First run skops untrusted types check
+    _trusted = [
+        "sklearn.ensemble._forest.RandomForestClassifier",
+        "sklearn.ensemble._iforest.IsolationForest",
+        "sklearn.tree._classes.DecisionTreeClassifier",
+        "sklearn.tree._classes.ExtraTreeRegressor",
+        "sklearn.tree._tree.Tree",
+        "numpy.ndarray",
+    ]
+
+    # 1. First run skops untrusted types check, permitting only our explicit _trusted list
     try:
-        untrusted = sio.get_untrusted_types(file=filepath)
+        untrusted = [t for t in sio.get_untrusted_types(file=filepath) if t not in _trusted]
     except Exception as e:
         raise ValueError(f"Invalid model file format or structural check failed: {e}")
         
@@ -168,13 +177,6 @@ def safe_load_model(filepath: Path):
     walk(schema)
 
     # Pass explicit trusted list to skops — defence-in-depth alongside the allowlist check above
-    _trusted = [
-        "sklearn.ensemble._forest.RandomForestClassifier",
-        "sklearn.ensemble._iforest.IsolationForest",
-        "sklearn.tree._classes.DecisionTreeClassifier",
-        "sklearn.tree._classes.ExtraTreeRegressor",
-        "numpy.ndarray",
-    ]
     return sio.load(filepath, trusted=_trusted)
 
 
