@@ -19,7 +19,7 @@ for _p in ["/opt/homebrew/bin", "/usr/local/bin"]:
 import time
 import typer
 import platform
-from typing import Tuple, Optional, Dict, Any
+from typing import Annotated, Tuple, Optional, Dict, Any
 from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
@@ -230,7 +230,7 @@ def recursive_build_tree(tree_node: Tree, graph_json: dict, current_node_id: str
     
     for edge, node in resolved_edges:
         ntype = node["data"].get("type")
-        if ntype == "process":
+        if ntype in ("process", "runtime_init"):
             processes.append((edge, node))
         elif ntype == "network":
             networks.append((edge, node))
@@ -288,10 +288,16 @@ def build_cascade_tree(target: str, target_type: str, graph_json: dict) -> Tree:
     
     # We find root processes (those with no incoming clone/fork/execve edges)
     all_targets = set(e["data"]["target"] for e in graph_json.get("edges", []))
-    roots = [n for n in graph_json.get("nodes", []) if n["data"]["type"] == "process" and n["data"]["id"] not in all_targets]
+    roots = [
+        n for n in graph_json.get("nodes", [])
+        if n["data"].get("type") in ("process", "runtime_init") and n["data"]["id"] not in all_targets
+    ]
     
     if not roots and graph_json.get("nodes"):
-        roots = [n for n in graph_json.get("nodes", []) if n["data"]["type"] == "process"]
+        roots = [
+            n for n in graph_json.get("nodes", [])
+            if n["data"].get("type") in ("process", "runtime_init")
+        ]
         
     for root_node in roots:
         root_id = root_node["data"]["id"]
@@ -335,12 +341,12 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
         (is_malicious, confidence, graph_data, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path)
     """
     _purge_stale_quarantine()
-    from sandbox.sandbox import run_sandbox
+    from sandbox.sandbox import run_sandbox, EbpfLoaderError, EbpfUnavailable
     from monitor.parser import parse_strace_log
     from monitor.signatures import load_signatures, match_signatures
     from monitor.timeline import detect_temporal_patterns
     from monitor.yara import scan_with_yara
-    from monitor.ngrams import extract_ngrams, detect_suspicious_ngrams
+    from monitor.ngrams import extract_ngrams, extract_ngrams_from_events, detect_suspicious_ngrams
     from graph.builder import build_cascade_graph
     from ml.detector import detect_anomaly
 
@@ -356,15 +362,24 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
 
     task1 = progress.add_task(f"[yellow]Sandboxing {target} ({target_type}) [{engine}]...", total=None)
     if engine == "ebpf":
-        sandbox_res = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="ebpf", loader_path=loader_path)
+        try:
+            sandbox_res = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="ebpf", loader_path=loader_path)
+        except (EbpfUnavailable, EbpfLoaderError) as e:
+            progress.update(task1, description=f"[bold red]✖[/] [dim]eBPF sandbox failed for {target}: {e}[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, None
         if isinstance(sandbox_res, tuple):
             log_path, parsed_data = sandbox_res
         else:
             log_path = sandbox_res
             parsed_data = None
-        if not parsed_data and (not log_path or not Path(log_path).exists()):
+        container_failed_empty = (
+            isinstance(parsed_data, dict)
+            and parsed_data.get("stats", {}).get("container_exit_code") is not None
+            and not parsed_data.get("events")
+        )
+        if container_failed_empty or (not parsed_data and (not log_path or not Path(log_path).exists())):
             progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
-            return False, 0.0, {}, {}, [], [], [], {}, log_path
+            return False, 0.0, {}, parsed_data or {}, [], [], [], {}, log_path
         progress.update(task1, description=f"[bold green]✔[/] [dim]eBPF monitoring complete: {target}[/]")
     else:
         log_path = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="strace")
@@ -409,9 +424,12 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
     # ── YARA rule scanning (best-effort) ──
     try:
         # If sandbox quarantined extracted binaries, scan them alongside the log.
-        _qdir_sidecar = Path(log_path).with_suffix(".qdir")
-        _quarantine_dir = _qdir_sidecar.read_text(encoding="utf-8").strip() if _qdir_sidecar.exists() else None
-        yara_matches = scan_with_yara(log_path=log_path, package_dir=_quarantine_dir)
+        _qdir_sidecar = Path(log_path).with_suffix(".qdir") if log_path else None
+        _quarantine_dir = _qdir_sidecar.read_text(encoding="utf-8").strip() if _qdir_sidecar and _qdir_sidecar.exists() else None
+        yara_matches = scan_with_yara(
+            log_path=None if engine == "ebpf" else log_path,
+            package_dir=_quarantine_dir,
+        )
         if yara_matches:
             console.print(f"[dim italic]  🔍 {len(yara_matches)} YARA rule(s) matched[/]")
     except Exception as e:
@@ -419,7 +437,10 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
 
     # ── Syscall N-gram Fingerprinting (best-effort) ──
     try:
-        ngram_data = extract_ngrams(log_path, n=3)
+        if engine == "ebpf":
+            ngram_data = extract_ngrams_from_events(parsed_data.get("events", []), n=3)
+        else:
+            ngram_data = extract_ngrams(log_path, n=3)
         suspicious_ng = detect_suspicious_ngrams(ngram_data)
         if suspicious_ng:
             console.print(f"[dim italic]  🧬 {len(suspicious_ng)} suspicious n-gram pattern(s) detected[/]")
@@ -491,16 +512,16 @@ def send_gui_telemetry(event: str, payload: dict):
 
 @app.command()
 def analyze(
-    target: str = typer.Argument(..., help="Package name, bulk file, or installer"),
-    type: str = typer.Option(None, "--type", "-t", help="Force 'pip', 'npm', 'dmg', 'exe', or 'bulk'"),
-    url: str = typer.Option(None, "--url", "-u", help="Optional URL for private dependencies"),
-    sarif: str = typer.Option(None, "--sarif", "-s", help="Output SARIF report to this file path"),
-    gui: bool = typer.Option(False, "--gui", "-g", help="Send analysis telemetry to running GUI dashboard"),
-    ai: bool = typer.Option(False, "--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Dry-run mode to print raw LLM prompts/responses"),
-    controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
-    engine: str = typer.Option("strace", "--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)"),
-    loader_path: str = typer.Option("tracetree-loader", "--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)"),
+    target: Annotated[str, typer.Argument(help="Package name, bulk file, or installer")],
+    type: Annotated[Optional[str], typer.Option("--type", "-t", help="Force 'pip', 'npm', 'dmg', 'exe', or 'bulk'")] = None,
+    url: Annotated[Optional[str], typer.Option("--url", "-u", help="Optional URL for private dependencies")] = None,
+    sarif: Annotated[Optional[str], typer.Option("--sarif", "-s", help="Output SARIF report to this file path")] = None,
+    gui: Annotated[bool, typer.Option("--gui", "-g", help="Send analysis telemetry to running GUI dashboard")] = False,
+    ai: Annotated[bool, typer.Option("--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Dry-run mode to print raw LLM prompts/responses")] = False,
+    controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
+    engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
+    loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
 ):
     """Run a behavioral cascade analysis on a suspicious target."""
     if engine not in ("strace", "ebpf"):
@@ -567,7 +588,7 @@ def analyze(
                 targets_to_analyze = [line.strip() for line in f if line.strip() and not line.startswith("#")]
         else:
             console.print(f"[bold red]Error:[/] Bulk file {target} not found.")
-            return
+            raise typer.Exit(1)
         # Guess sub-type for bulk items
         sub_type = "npm" if "package.json" in target else "pip"
     elif target_type in ("bulk-pip", "bulk-npm"):
@@ -579,6 +600,7 @@ def analyze(
         targets_to_analyze = [target]
         sub_type = target_type
 
+    has_failure = False
     for current_target in targets_to_analyze:
         if gui:
             send_gui_telemetry("investigation_started", {
@@ -604,6 +626,8 @@ def analyze(
             reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
 
         if not graph_data:
+            has_failure = True
+            console.print(f"[bold red]Error:[/] Sandbox/analysis failed for {current_target}.")
             if gui:
                 send_gui_telemetry("step_completed", {
                     "sessionId": "cli-session",
@@ -945,6 +969,7 @@ def analyze(
             yara_matches=yara_matches,
             log_path=log_path,
             controlled_network=controlled_network,
+            engine=engine,
         )
 
         terminal_receipt_text = render_terminal_receipt(receipt)
@@ -1066,6 +1091,9 @@ def analyze(
                 "confidence_score": risk_score,
                 "durationMs": 0
             })
+
+    if has_failure:
+        raise typer.Exit(1)
 
 def train_cli():
     """CLI entrypoint dynamically executing cascade-train"""
@@ -1314,10 +1342,26 @@ def mcp(
 # ------------------------------------------------------------------ #
 
 def _session_dir() -> Path:
-    """Return a user-private session dir (avoids world-readable /tmp on shared hosts)."""
+    """Return a user-private session dir (avoids world-readable /tmp on shared hosts).
+
+    Override with TRACETREE_SESSION_DIR env var (useful in test environments where
+    the default XDG path may not be writable or stat-able due to sandbox restrictions).
+    """
+    override = os.environ.get("TRACETREE_SESSION_DIR")
+    if override:
+        base = Path(override)
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return base
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     base = Path(xdg) / "tracetree" if xdg else Path.home() / ".local" / "share" / "tracetree" / "sessions"
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (FileExistsError, OSError):
+        # exist_ok=True should suppress EEXIST; some sandbox/OS configurations
+        # surface EEXIST before Python's suppression logic runs.  If the path
+        # is already a directory (confirmed by is_dir), proceed silently.
+        # OSError may also occur in restricted environments.
+        pass
     return base
 
 _SESSION_DIR = _session_dir()
@@ -1576,14 +1620,14 @@ def watch(
 
 @app.command(name="check")
 def check(
-    file_or_command: str = typer.Argument(..., help="File path or command to check."),
-    output: str = typer.Option(
-        "report",
+    file_or_command: Annotated[str, typer.Argument(help="File path or command to check.")],
+    output: Annotated[str, typer.Option(
         "--output", "-o",
         help="Output format: 'report' (Rich console) or 'json'.",
-    ),
-    controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
-    engine: str = typer.Option("strace", "--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)"),
+    )] = "report",
+    controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
+    engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
+    loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
 ):
     """
     Quick on-demand scan of a specific file or command.
@@ -1599,7 +1643,7 @@ def check(
     if engine == "ebpf":
         from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
         try:
-            check_ebpf_prerequisites()
+            check_ebpf_prerequisites(loader_path=loader_path)
         except EbpfUnavailable as e:
             console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
             raise typer.Exit(1)
@@ -1655,22 +1699,41 @@ def check(
         target_type = "pip"
 
     if engine == "ebpf":
-        sandbox_res = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network, engine="ebpf")
+        from sandbox.sandbox import EbpfLoaderError, EbpfUnavailable
+        try:
+            sandbox_res = run_sandbox(
+                str(target_path),
+                target_type,
+                workspace_root=str(repo_path),
+                controlled_network=controlled_network,
+                engine="ebpf",
+                loader_path=loader_path,
+            )
+        except (EbpfUnavailable, EbpfLoaderError) as e:
+            console.print(f"[bold red]Error:[/] eBPF sandbox failed: {e}")
+            raise typer.Exit(1)
         if isinstance(sandbox_res, tuple):
             log_path, parsed = sandbox_res
         else:
             log_path = sandbox_res
             parsed = None
-        if not parsed:
+        if (
+            not parsed
+            or not log_path
+            or (
+                parsed.get("stats", {}).get("container_exit_code") is not None
+                and not parsed.get("events")
+            )
+        ):
             console.print("[bold red]Error:[/] eBPF sandbox failed — no events captured.")
-            return
+            raise typer.Exit(1)
         from graph.builder import build_cascade_graph
         from ml.detector import detect_anomaly
     else:
         log_path = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network, engine="strace")
         if not log_path or not Path(log_path).exists():
             console.print("[bold red]Error:[/] Sandbox failed — check that Docker is running.")
-            return
+            raise typer.Exit(1)
 
         from monitor.parser import parse_strace_log
         from graph.builder import build_cascade_graph

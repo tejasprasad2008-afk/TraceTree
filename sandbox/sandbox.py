@@ -94,6 +94,14 @@ def find_container_cgroup_id(container, client=None) -> int:
     if hasattr(container, "attrs") and isinstance(container.attrs, dict):
         pid = container.attrs.get("State", {}).get("Pid")
 
+    if (not pid or pid <= 0) and hasattr(container, "reload"):
+        try:
+            container.reload()
+        except Exception:
+            pass
+        if hasattr(container, "attrs") and isinstance(container.attrs, dict):
+            pid = container.attrs.get("State", {}).get("Pid")
+
     if not pid or pid <= 0:
         raise RuntimeError(
             f"Container {cid_str} has no valid host PID in State.Pid (container may not be running)"
@@ -783,6 +791,22 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
 
         if engine == "ebpf":
             # 1. Resolve container's cgroup v2 id
+            # docker-py client.containers.run(..., detach=True) returns a Container
+            # whose attrs may be from container creation (State.Pid == 0).
+            # Wait briefly for docker daemon to start the container process.
+            for _ in range(50):
+                try:
+                    container.reload()
+                except Exception:
+                    pass
+                c_pid = container.attrs.get("State", {}).get("Pid", 0) if hasattr(container, "attrs") and isinstance(container.attrs, dict) else 0
+                c_status = getattr(container, "status", None) or (
+                    container.attrs.get("State", {}).get("Status") if hasattr(container, "attrs") and isinstance(container.attrs, dict) else None
+                )
+                if (c_pid and c_pid > 0) or c_status == "exited":
+                    break
+                time.sleep(0.02)
+
             try:
                 cgroup_id = find_container_cgroup_id(container, client)
             except RuntimeError as err:
@@ -825,6 +849,7 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                 loader_path=loader_path,
                 timeout=timeout,
                 check_platform=False,
+                framed=True,
             )
             ebpf_eng.start()
             # 3. Release start gate inside container
@@ -877,13 +902,15 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         log_dir.mkdir(exist_ok=True)
         log_file_name = Path(target).name
         log_file_path = log_dir / f"{log_file_name}_{target_type}_strace.log"
+        ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
+        active_log_path = ebpf_log_path if engine == "ebpf" else log_file_path
 
         # Pull extracted files to quarantine BEFORE strace log lookup and container teardown
         # so StaticDisassemblyAnalyzer and YARA can still inspect downloaded packages even if strace failed.
         if target_type in ("zip-malware", "pip", "npm", "mcp"):
             try:
                 quarantine_base = Path.cwd() / ".tracetree" / "quarantine"
-                quarantine_dir = quarantine_base / log_file_path.stem
+                quarantine_dir = quarantine_base / active_log_path.stem
                 if quarantine_dir.exists():
                     shutil.rmtree(quarantine_dir, ignore_errors=True)
                 quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -899,14 +926,13 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                         _extract_tar_safely(qtar, quarantine_dir)
 
                 # Write sidecar so perform_analysis() knows where to find the files
-                sidecar = log_file_path.with_suffix(".qdir")
+                sidecar = active_log_path.with_suffix(".qdir")
                 sidecar.write_text(str(quarantine_dir), encoding="utf-8")
                 console.print(f"[dim]Retained extracted files at {quarantine_dir} for static analysis[/]")
             except Exception as _qe:
                 log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
 
         if engine == "ebpf":
-            ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
             with open(ebpf_log_path, "w", encoding="utf-8") as f:
                 json.dump(parsed_ebpf_data or {}, f, indent=2, default=str)
             return str(ebpf_log_path), (parsed_ebpf_data or {})
