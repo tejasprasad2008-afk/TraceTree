@@ -395,3 +395,98 @@ class TestReplayEvaluationCounts:
 
         assert counts[MALICIOUS] == 1  # exactly test_malicious.sh
         assert counts[CLEAN] + counts[NEEDS_REVIEW] + counts[MALICIOUS] == 21
+
+
+class TestRule8DemotedToReview:
+    """Rule 8 demoted to NEEDS_REVIEW; Rule 7 remains MALICIOUS."""
+
+    def test_h03_touch_tmp_yields_needs_review(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 10,
+                    "type": "execve",
+                    "target": "/usr/bin/touch",
+                    "details": {
+                        "retval": 0,
+                        "filename": "/usr/bin/touch",
+                        "argv": "touch /tmp/a/b/f",
+                    },
+                }
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == NEEDS_REVIEW
+        assert verdict.evidence == []
+        assert any("/tmp/a/b/f" in r and "10" in r for r in verdict.reasons)
+
+    def test_h05_cat_tmp_yields_needs_review(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 20,
+                    "type": "execve",
+                    "target": "/bin/cat",
+                    "details": {
+                        "retval": 0,
+                        "filename": "/bin/cat",
+                        "argv": "cat /tmp/h",
+                    },
+                }
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == NEEDS_REVIEW
+        assert verdict.evidence == []
+        assert any("/tmp/h" in r and "20" in r for r in verdict.reasons)
+
+    def test_m09_bash_written_tmp_script_yields_needs_review(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 5,
+                    "type": "openat",
+                    "target": "/tmp/x9.sh",
+                    "details": {"flags": 65, "retval": 3, "path": "/tmp/x9.sh"},
+                },
+                {
+                    "sequence_id": 12,
+                    "type": "execve",
+                    "target": "/bin/bash",
+                    "details": {
+                        "retval": 0,
+                        "filename": "/bin/bash",
+                        "argv": "bash /tmp/x9.sh",
+                    },
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == NEEDS_REVIEW
+        assert verdict.evidence == []
+        assert any("/tmp/x9.sh" in r and "5" in r and "12" in r for r in verdict.reasons)
+
+    def test_m02_unreadable_exec_after_writable_write_yields_malicious_via_rule_7(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 10,
+                    "type": "openat",
+                    "target": "/tmp/m02_payload",
+                    "details": {"flags": 65, "retval": 3, "path": "/tmp/m02_payload"},
+                },
+                {
+                    "sequence_id": 20,
+                    "type": "execve",
+                    "target": "",
+                    "details": {
+                        "retval": 0,
+                        "execve_filename_unreadable": True,
+                        "argv": "/bin/sh /tmp/m02_payload",
+                    },
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == MALICIOUS
+        assert any(e.rule == "unreadable_exec_after_writable_write" for e in verdict.evidence)

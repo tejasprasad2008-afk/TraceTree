@@ -349,44 +349,90 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
                         )
                     )
 
-        # Rule 1 & Rule 2: EXEC checks
+        # Rule 1, 2, 7, 8: EXEC checks
         if evt_type == "execve":
             # Failed or superseded exec attempts must not count
             retval = details.get("retval")
             if retval is not None and retval < 0:
                 continue
-            if details.get("execve_filename_unreadable"):
-                continue
 
+            is_unreadable = bool(details.get("execve_filename_unreadable"))
             target_path = _get_target_path(evt)
-            if not target_path:
-                continue
+            target_from_argv = False
 
-            norm_exec = os.path.normpath(target_path)
+            argv_str = details.get("argv", "")
+            argv_tokens = argv_str.split() if argv_str else []
 
-            # Rule 1: exec of a path under /tmp, /dev/shm, /var/tmp or a home directory
-            if _is_writable_path(norm_exec):
-                item_counter += 1
-                evidence_items.append(
-                    EvidenceItem(
-                        id=f"ev-{item_counter}",
-                        rule="exec_writable_path",
-                        sequence_ids=seq_ids,
-                        details={"path": norm_exec},
-                    )
-                )
+            # 1. When execve_filename_unreadable is set, use the first token of argv as exec target
+            if is_unreadable or not target_path:
+                if argv_tokens:
+                    target_path = argv_tokens[0]
+                    target_from_argv = True
 
-            # Rule 2: exec of a path the run itself wrote earlier
-            if norm_exec in written_paths:
-                prior_seqs = [s for s in written_paths[norm_exec] if s is not None and (seq_id is None or s < seq_id)]
-                if prior_seqs:
+            if target_path:
+                norm_exec = os.path.normpath(target_path)
+
+                # Rule 1: exec of a path under /tmp, /dev/shm, /var/tmp or a home directory
+                if _is_writable_path(norm_exec):
                     item_counter += 1
+                    ev_details: Dict[str, Any] = {"path": norm_exec}
+                    if target_from_argv:
+                        ev_details["target_from_argv"] = True
                     evidence_items.append(
                         EvidenceItem(
                             id=f"ev-{item_counter}",
-                            rule="exec_self_written_path",
-                            sequence_ids=prior_seqs + seq_ids,
-                            details={"path": norm_exec, "write_sequence_ids": prior_seqs},
+                            rule="exec_writable_path",
+                            sequence_ids=seq_ids,
+                            details=ev_details,
+                        )
+                    )
+
+                # Rule 2: exec of a path the run itself wrote earlier
+                if norm_exec in written_paths:
+                    prior_seqs = [s for s in written_paths[norm_exec] if s is not None and (seq_id is None or s < seq_id)]
+                    if prior_seqs:
+                        item_counter += 1
+                        ev_details = {"path": norm_exec, "write_sequence_ids": prior_seqs}
+                        if target_from_argv:
+                            ev_details["target_from_argv"] = True
+                        evidence_items.append(
+                            EvidenceItem(
+                                id=f"ev-{item_counter}",
+                                rule="exec_self_written_path",
+                                sequence_ids=prior_seqs + seq_ids,
+                                details=ev_details,
+                            )
+                        )
+
+            # 2. Rule 7: unreadable_exec_after_writable_write
+            # An exec with unreadable filename, preceded in the same run by a write to a writable path
+            # whose normalized path equals argv[0] or any argv token, is hard evidence citing the write
+            # and exec sequence IDs. An unreadable exec with no matching write must NOT be evidence.
+            if is_unreadable and argv_tokens:
+                matched_writes: List[int] = []
+                matched_paths: List[str] = []
+                for tok in argv_tokens:
+                    norm_tok = os.path.normpath(tok)
+                    if norm_tok in written_paths and _is_writable_path(norm_tok):
+                        prior_seqs = [s for s in written_paths[norm_tok] if s is not None and (seq_id is None or s < seq_id)]
+                        if prior_seqs:
+                            matched_writes.extend(prior_seqs)
+                            matched_paths.append(norm_tok)
+
+                if matched_writes:
+                    item_counter += 1
+                    unique_writes = sorted(list(set(matched_writes)))
+                    evidence_items.append(
+                        EvidenceItem(
+                            id=f"ev-{item_counter}",
+                            rule="unreadable_exec_after_writable_write",
+                            sequence_ids=unique_writes + seq_ids,
+                            details={
+                                "path": matched_paths[0],
+                                "matched_paths": matched_paths,
+                                "write_sequence_ids": unique_writes,
+                                "argv": argv_str,
+                            },
                         )
                     )
 

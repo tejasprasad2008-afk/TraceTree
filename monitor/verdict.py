@@ -7,9 +7,16 @@ Evaluates deterministic security invariants for eBPF telemetry.
 Returns state in {CLEAN, NEEDS_REVIEW, MALICIOUS}.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
-from monitor.evidence import EvidenceItem, extract_hard_evidence
+from monitor.evidence import (
+    EvidenceItem,
+    extract_hard_evidence,
+    _get_target_path,
+    _is_writable_path,
+    _is_write_intent,
+)
 from monitor.utils import BENIGN_BINARIES
 
 CLEAN = "CLEAN"
@@ -215,6 +222,52 @@ def decide(
 
     if has_lost:
         review_reasons.append("Telemetry gap detected in stream (LOST record present)")
+
+    # 2e. Exec with argv[1] pointing to a writable prefix or a path written earlier in the run
+    written_paths: Dict[str, List[int]] = {}
+    for e in events:
+        evt_type = (e.get("type") or "").lower()
+        seq_id = e.get("sequence_id")
+        if seq_id is None:
+            seq_id = e.get("details", {}).get("sequence_id")
+        if _is_write_intent(e):
+            target = _get_target_path(e)
+            if target:
+                norm_p = os.path.normpath(target)
+                written_paths.setdefault(norm_p, []).append(seq_id)
+        elif evt_type == "execve":
+            retval = e.get("retval")
+            if retval is None:
+                retval = e.get("details", {}).get("retval")
+            if isinstance(retval, (int, float)) and retval < 0:
+                continue
+            argv_val = e.get("details", {}).get("argv") or e.get("argv") or ""
+            argv_tokens = argv_val.split() if isinstance(argv_val, str) else list(argv_val)
+            if len(argv_tokens) >= 2:
+                first_tok = argv_tokens[0]
+                second_tok = argv_tokens[1]
+                if (
+                    not first_tok.startswith("-")
+                    and not second_tok.startswith("-")
+                    and os.path.isabs(second_tok)
+                ):
+                    norm_second = os.path.normpath(second_tok)
+                    is_abs_writable = _is_writable_path(norm_second)
+                    prior_seqs = [
+                        s
+                        for s in written_paths.get(norm_second, [])
+                        if s is not None and (seq_id is None or s < seq_id)
+                    ]
+                    is_prev_written = bool(prior_seqs) or (
+                        seq_id is None and norm_second in written_paths
+                    )
+                    if is_abs_writable or is_prev_written:
+                        exec_seqs = [seq_id] if seq_id is not None else []
+                        cite_seqs = (prior_seqs + exec_seqs) if prior_seqs else exec_seqs
+                        review_reasons.append(
+                            f"Exec argv[1] references writable or prior-written path "
+                            f"{norm_second} (sequences {cite_seqs})"
+                        )
 
     if review_reasons:
         return ThreeStateVerdict(

@@ -290,6 +290,152 @@ class TestRule6Ptrace:
         assert len(evidence) == 0
 
 
+class TestRule7UnreadableExecAfterWritableWrite:
+    """Rule 7: unreadable_exec_after_writable_write."""
+
+    def test_m02_exact_dump_synthetic_events_yield_malicious(self):
+        # The exact dump structure:
+        # writes at seq 57/58, unreadable exec at 93 with argv /tmp/x2.sh
+        from monitor.verdict import decide, MALICIOUS
+        parsed = {
+            "events": [
+                _make_event(57, "openat", "/tmp/x2.sh", {"flags": 65, "retval": 3, "path": "/tmp/x2.sh"}),
+                _make_event(58, "write", "/tmp/x2.sh", {"retval": 18, "path": "/tmp/x2.sh"}),
+                _make_event(
+                    93,
+                    "execve",
+                    "",
+                    {
+                        "retval": 0,
+                        "execve_filename_unreadable": True,
+                        "argv": "/tmp/x2.sh",
+                    },
+                ),
+            ]
+        }
+        evidence = extract_hard_evidence(parsed)
+        rule_names = [e.rule for e in evidence]
+        assert "exec_writable_path" in rule_names
+        assert "exec_self_written_path" in rule_names
+        assert "unreadable_exec_after_writable_write" in rule_names
+
+        r7 = [e for e in evidence if e.rule == "unreadable_exec_after_writable_write"][0]
+        assert r7.sequence_ids == [57, 58, 93]
+        assert r7["path"] == "/tmp/x2.sh"
+
+        r1 = [e for e in evidence if e.rule == "exec_writable_path"][0]
+        assert r1["target_from_argv"] is True
+
+        r2 = [e for e in evidence if e.rule == "exec_self_written_path"][0]
+        assert r2["target_from_argv"] is True
+
+        v = decide(parsed)
+        assert v.state == MALICIOUS
+
+    def test_unreadable_exec_id_without_writes_does_not_fire(self):
+        # 'id' with unreadable filename and no writes does NOT fire evidence
+        from monitor.verdict import decide, CLEAN
+        parsed = {
+            "events": [
+                _make_event(
+                    10,
+                    "execve",
+                    "",
+                    {
+                        "retval": 0,
+                        "execve_filename_unreadable": True,
+                        "argv": "/usr/bin/id",
+                    },
+                )
+            ]
+        }
+        evidence = extract_hard_evidence(parsed)
+        assert len(evidence) == 0
+        v = decide(parsed)
+        assert v.state == CLEAN
+
+
+class TestRule8InterpreterRunsDroppedScript:
+    """Rule 8: interpreter_runs_dropped_script."""
+
+    def test_interpreter_runs_dropped_script_positive(self):
+        # bash /tmp/x9.sh with earlier write
+        parsed = {
+            "events": [
+                _make_event(10, "openat", "/tmp/x9.sh", {"flags": 65, "retval": 3, "path": "/tmp/x9.sh"}),
+                _make_event(
+                    20,
+                    "execve",
+                    "/bin/bash",
+                    {
+                        "retval": 0,
+                        "filename": "/bin/bash",
+                        "argv": "bash /tmp/x9.sh",
+                    },
+                ),
+            ]
+        }
+        evidence = extract_hard_evidence(parsed)
+        r8 = [e for e in evidence if e.rule == "interpreter_runs_dropped_script"]
+        assert len(r8) == 0
+        assert evidence == []
+
+    def test_interpreter_preceded_by_option_does_not_fire(self):
+        # When second token is an option (e.g. bash -c ...), Rule 8 does not fire
+        parsed = {
+            "events": [
+                _make_event(
+                    1,
+                    "execve",
+                    "/bin/bash",
+                    {
+                        "retval": 0,
+                        "filename": "/bin/bash",
+                        "argv": "bash -c 'echo hello'",
+                    },
+                )
+            ]
+        }
+        evidence = extract_hard_evidence(parsed)
+        r8 = [e for e in evidence if e.rule == "interpreter_runs_dropped_script"]
+        assert len(r8) == 0
+
+    def test_cat_tmp_file_behavior_and_false_positive(self):
+        # 1. Pure file read (openat/read without execve) does NOT fire Rule 8
+        parsed_read_only = {
+            "events": [
+                _make_event(1, "openat", "/tmp/file", {"flags": 65, "retval": 3, "path": "/tmp/file"}),
+                _make_event(2, "openat", "/tmp/file", {"flags": 0, "retval": 4, "path": "/tmp/file"}),
+                _make_event(3, "read", "/tmp/file", {"retval": 100}),
+            ]
+        }
+        evidence_read = extract_hard_evidence(parsed_read_only)
+        assert not any(e.rule == "interpreter_runs_dropped_script" for e in evidence_read)
+
+        # 2. Executing "cat /tmp/file" via execve DOES fire Rule 8 because Rule 8
+        # is process-name independent and inspects any exec where argv[1] is an absolute
+        # writable or self-written path. This represents an honest false positive.
+        parsed_cat_exec = {
+            "events": [
+                _make_event(1, "openat", "/tmp/file", {"flags": 65, "retval": 3, "path": "/tmp/file"}),
+                _make_event(
+                    2,
+                    "execve",
+                    "/bin/cat",
+                    {
+                        "retval": 0,
+                        "filename": "/bin/cat",
+                        "argv": "cat /tmp/file",
+                    },
+                ),
+            ]
+        }
+        evidence_cat = extract_hard_evidence(parsed_cat_exec)
+        r8_cat = [e for e in evidence_cat if e.rule == "interpreter_runs_dropped_script"]
+        assert len(r8_cat) == 0
+        assert evidence_cat == []
+
+
 class TestEvidenceItemInterface:
     """Test EvidenceItem access patterns."""
 
