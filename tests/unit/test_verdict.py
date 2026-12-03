@@ -490,3 +490,149 @@ class TestRule8DemotedToReview:
         verdict = decide(parsed)
         assert verdict.state == MALICIOUS
         assert any(e.rule == "unreadable_exec_after_writable_write" for e in verdict.evidence)
+
+
+class TestEmptyArgvPostExecRead:
+    """Close empty-argv evasion: write -> later exec -> later read-only open by same process."""
+
+    def test_m09_exact_shape_empty_argv_yields_needs_review(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 57,
+                    "type": "openat",
+                    "target": "/tmp/x9.sh",
+                    "tgid": 100,
+                    "start_time_ns": 1000,
+                    "details": {"flags": 577, "retval": 3, "path": "/tmp/x9.sh"},
+                },
+                {
+                    "sequence_id": 58,
+                    "type": "openat",
+                    "target": "/tmp/x9.sh",
+                    "tgid": 100,
+                    "start_time_ns": 1000,
+                    "details": {"flags": 1089, "retval": 3, "path": "/tmp/x9.sh"},
+                },
+                {
+                    "sequence_id": 60,
+                    "type": "execve",
+                    "target": "/usr/bin/chmod",
+                    "tgid": 101,
+                    "start_time_ns": 2000,
+                    "details": {"retval": 0, "filename": "/usr/bin/chmod", "argv": ""},
+                },
+                {
+                    "sequence_id": 93,
+                    "type": "execve",
+                    "target": "/usr/bin/bash",
+                    "tgid": 102,
+                    "start_time_ns": 3000,
+                    "phase": "post_exec",
+                    "details": {"retval": 0, "filename": "/usr/bin/bash", "argv": ""},
+                },
+                {
+                    "sequence_id": 130,
+                    "type": "openat",
+                    "target": "/tmp/x9.sh",
+                    "tgid": 102,
+                    "start_time_ns": 3000,
+                    "details": {"flags": 0, "retval": 3, "path": "/tmp/x9.sh"},
+                },
+                {
+                    "sequence_id": 133,
+                    "type": "execve",
+                    "target": "/usr/bin/rm",
+                    "tgid": 103,
+                    "start_time_ns": 4000,
+                    "details": {"retval": 0, "filename": "/usr/bin/rm", "argv": ""},
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == NEEDS_REVIEW
+        assert verdict.evidence == []
+        assert any(
+            "/tmp/x9.sh" in r and "57" in r and "93" in r and "130" in r
+            for r in verdict.reasons
+        )
+
+    def test_write_tmp_no_post_exec_read_stays_clean(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 10,
+                    "type": "openat",
+                    "target": "/tmp/f",
+                    "tgid": 100,
+                    "start_time_ns": 1000,
+                    "details": {"flags": 577, "retval": 3, "path": "/tmp/f"},
+                },
+                {
+                    "sequence_id": 20,
+                    "type": "execve",
+                    "target": "/usr/bin/true",
+                    "tgid": 101,
+                    "start_time_ns": 2000,
+                    "details": {"retval": 0, "filename": "/usr/bin/true", "argv": ""},
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == CLEAN
+
+    def test_failed_exec_does_not_trigger_post_exec_read(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 10,
+                    "type": "openat",
+                    "target": "/tmp/f",
+                    "tgid": 100,
+                    "start_time_ns": 1000,
+                    "details": {"flags": 577, "retval": 3, "path": "/tmp/f"},
+                },
+                {
+                    "sequence_id": 20,
+                    "type": "execve",
+                    "target": "/usr/bin/bash",
+                    "tgid": 102,
+                    "start_time_ns": 3000,
+                    "details": {"retval": -2, "filename": "/usr/bin/bash", "argv": ""},
+                },
+                {
+                    "sequence_id": 30,
+                    "type": "openat",
+                    "target": "/tmp/f",
+                    "tgid": 102,
+                    "start_time_ns": 3000,
+                    "details": {"flags": 0, "retval": 3, "path": "/tmp/f"},
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == CLEAN
+
+    def test_b01_style_benign_sequence_stays_clean(self):
+        parsed = {
+            "events": [
+                {
+                    "sequence_id": 1,
+                    "type": "execve",
+                    "target": "/usr/bin/ls",
+                    "tgid": 200,
+                    "start_time_ns": 5000,
+                    "details": {"retval": 0, "filename": "/usr/bin/ls", "argv": "ls -la"},
+                },
+                {
+                    "sequence_id": 2,
+                    "type": "openat",
+                    "target": "/etc/ld.so.cache",
+                    "tgid": 200,
+                    "start_time_ns": 5000,
+                    "details": {"flags": 0, "retval": 3, "path": "/etc/ld.so.cache"},
+                },
+            ]
+        }
+        verdict = decide(parsed)
+        assert verdict.state == CLEAN

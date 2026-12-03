@@ -83,6 +83,25 @@ class ThreeStateVerdict:
         return self.experimental.get(key, default)
 
 
+def _get_proc_ident(event: Dict[str, Any]) -> Any:
+    """Return a process identity tuple using (tgid, start_time_ns) or fallback pid."""
+    details = event.get("details", {})
+    tgid = event.get("tgid")
+    if tgid is None:
+        tgid = details.get("tgid")
+    start_ns = event.get("start_time_ns")
+    if start_ns is None:
+        start_ns = details.get("start_time_ns")
+    if tgid is not None:
+        return ("tgid", tgid, start_ns if start_ns is not None else 0)
+    pid = event.get("pid")
+    if pid is not None:
+        if isinstance(pid, str) and pid.endswith("#pre_exec"):
+            pid = pid[:-9]
+        return ("pid", pid)
+    return None
+
+
 def decide(
     parsed_data: Optional[Dict[str, Any]] = None,
     graph_stats: Optional[Dict[str, Any]] = None,
@@ -223,9 +242,12 @@ def decide(
     if has_lost:
         review_reasons.append("Telemetry gap detected in stream (LOST record present)")
 
-    # 2e. Exec with argv[1] pointing to a writable prefix or a path written earlier in the run
+    # 2e & 2f. Exec with argv[1] pointing to writable/prior-written path,
+    # or write to writable path -> later exec -> later read-only open by same process
     written_paths: Dict[str, List[int]] = {}
-    for e in events:
+    written_writable: Dict[str, List[tuple]] = {}
+    execs_by_proc: Dict[Any, List[tuple]] = {}
+    for idx, e in enumerate(events):
         evt_type = (e.get("type") or "").lower()
         seq_id = e.get("sequence_id")
         if seq_id is None:
@@ -235,12 +257,17 @@ def decide(
             if target:
                 norm_p = os.path.normpath(target)
                 written_paths.setdefault(norm_p, []).append(seq_id)
+                if _is_writable_path(norm_p):
+                    written_writable.setdefault(norm_p, []).append((idx, seq_id))
         elif evt_type == "execve":
             retval = e.get("retval")
             if retval is None:
                 retval = e.get("details", {}).get("retval")
             if isinstance(retval, (int, float)) and retval < 0:
                 continue
+            proc_ident = _get_proc_ident(e)
+            if proc_ident is not None:
+                execs_by_proc.setdefault(proc_ident, []).append((idx, seq_id))
             argv_val = e.get("details", {}).get("argv") or e.get("argv") or ""
             argv_tokens = argv_val.split() if isinstance(argv_val, str) else list(argv_val)
             if len(argv_tokens) >= 2:
@@ -267,6 +294,35 @@ def decide(
                         review_reasons.append(
                             f"Exec argv[1] references writable or prior-written path "
                             f"{norm_second} (sequences {cite_seqs})"
+                        )
+        elif evt_type in ("open", "openat", "openat2"):
+            target = _get_target_path(e)
+            proc_ident = _get_proc_ident(e)
+            if target and proc_ident is not None:
+                norm_p = os.path.normpath(target)
+                writes = written_writable.get(norm_p, [])
+                execs = execs_by_proc.get(proc_ident, [])
+                if writes and execs:
+                    # Find write -> later exec -> still-later read-only open
+                    matched_exec_seq = None
+                    matched_write_seqs: List[Any] = []
+                    for e_idx, e_seq in reversed(execs):
+                        if not (e_idx < idx and (seq_id is None or e_seq is None or e_seq < seq_id)):
+                            continue
+                        w_seqs = [
+                            w_seq
+                            for w_idx, w_seq in writes
+                            if w_idx < e_idx and (e_seq is None or w_seq is None or w_seq < e_seq)
+                        ]
+                        if w_seqs:
+                            matched_exec_seq = e_seq
+                            matched_write_seqs = w_seqs
+                            break
+                    if matched_write_seqs:
+                        review_reasons.append(
+                            f"Writable path {norm_p} written (sequences {matched_write_seqs}), "
+                            f"followed by exec (sequence {matched_exec_seq}), "
+                            f"then read-only open by same process (sequence {seq_id})"
                         )
 
     if review_reasons:
