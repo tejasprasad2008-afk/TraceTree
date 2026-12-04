@@ -735,6 +735,11 @@ def render_terminal_receipt(receipt: Dict[str, Any]) -> str:
         for t in temps[:3]:
             lines.append(f"    • {t[:WIDTH - 6]}")
 
+    def _fmt_privacy(val: Any) -> str:
+        if val == "not_scanned":
+            return "not scanned"
+        return "YES" if val else "NO"
+
     lines += [
         SEP,
         center("— ARTIFACTS —"),
@@ -744,9 +749,9 @@ def render_terminal_receipt(receipt: Dict[str, Any]) -> str:
         f"    {artifacts.get('graph_sha256', 'N/A')[:WIDTH - 4]}",
         SEP,
         center("— PRIVACY —"),
-        row("  Raw syscalls included", f"{'YES' if privacy.get('raw_syscalls_included') else 'NO'}  "),
-        row("  Env values included", f"{'YES' if privacy.get('environment_values_included') else 'NO'}  "),
-        row("  Secrets included", f"{'YES' if privacy.get('secrets_included') else 'NO'}  "),
+        row("  Raw syscalls included", f"{_fmt_privacy(privacy.get('raw_syscalls_included'))}  "),
+        row("  Env values included", f"{_fmt_privacy(privacy.get('environment_values_included'))}  "),
+        row("  Secrets included", f"{_fmt_privacy(privacy.get('secrets_included'))}  "),
         THICK,
     ]
 
@@ -973,9 +978,9 @@ def build_behavior_receipt(
             **({"evidence_ids": evidence_ids, "experimental_rf_probability": round(rf_prob, 2) if rf_prob is not None else None} if engine == "ebpf" else {})
         },
         "privacy": {
-            "raw_syscalls_included": False,
-            "environment_values_included": False,
-            "secrets_included": False
+            "raw_syscalls_included": bool(log_path and Path(log_path).exists()),
+            "environment_values_included": "not_scanned",
+            "secrets_included": "not_scanned",
         }
     }
     return receipt

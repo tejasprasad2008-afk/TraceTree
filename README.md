@@ -12,6 +12,22 @@
 
 **TraceTree** (cascade-analyzer) is an autonomous security organism designed for the agentic era. It moves beyond simple scanning into a robust, hardened, and scalable detection ecosystem. Like its mascot, the spider, TraceTree weaves a comprehensive web of protection around your development workflow using its eight specialized "legs."
 
+## Status
+
+- **Platform & Capture**: The eBPF capture engine has been validated on Linux `aarch64` with Docker, cgroup v2, and BPF LSM (`lsm=bpf`). `x86_64` is untested.
+- **Verdicts & Scoring**: Verdicts are experimental. The three-state verdict (`CLEAN`, `NEEDS_REVIEW`, `MALICIOUS`) maps to CLI exit codes `0`, `2`, and `1` respectively. The Random Forest probability score is experimental and does not decide the state.
+- **Exec-Capture Race**: Empty `filename` or `argv` on `sys_enter_execve` user-memory reads is a known race condition and is partly mitigated by `NEEDS_REVIEW` rules.
+- **Session Storage**: Session history (including `runtime.log` when present) is stored unredacted on disk and should not be shared.
+
+## Known limitations
+
+- eBPF capture is tested only on Linux `aarch64` (Docker + cgroup v2 + BPF LSM); `x86_64` is untested.
+- Verdicts and the Random Forest probability score are experimental (the RF score does not decide the state).
+- The `execve` user-memory read race (empty `filename` or `argv` at syscall entry) is known and only partly mitigated by review rules.
+- Session history is stored unredacted and should not be shared.
+- Review rate (`NEEDS_REVIEW`) on benign scripts is roughly 35% in internal testing.
+- The benign and malicious test sets are small and were used during rule design.
+
 ## Table of Contents
 * [Repository Structure](#repository-structure)
 * [Behavior Receipt Export](#behavior-receipt-export)

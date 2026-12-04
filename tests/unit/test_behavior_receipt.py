@@ -1,5 +1,5 @@
 import pytest
-from orchestrator.ai_mesh import build_behavior_receipt, AIMeshOrchestrator
+from orchestrator.ai_mesh import build_behavior_receipt, render_terminal_receipt, AIMeshOrchestrator
 from ml.detector import AnomalyVerdict
 
 def test_build_behavior_receipt_structure():
@@ -54,6 +54,47 @@ def test_build_behavior_receipt_structure():
     assert receipt["verdict"]["confidence"] == 0.15
     assert receipt["verdict"]["review_required"] is True  # True because matched_sigs > 0
     assert receipt["privacy"]["raw_syscalls_included"] is False
+    assert receipt["privacy"]["environment_values_included"] == "not_scanned"
+    assert receipt["privacy"]["secrets_included"] == "not_scanned"
+
+
+def test_receipt_privacy_with_log_and_ebpf_rendering(tmp_path):
+    from monitor.verdict import decide
+
+    runtime_log = tmp_path / "runtime.log"
+    runtime_log.write_text('{"events": []}', encoding="utf-8")
+
+    parsed = {"events": []}
+    graph_data = {"nodes": [], "edges": [], "stats": {"node_count": 1}}
+    verdict = decide(parsed, graph_data["stats"], rf_probability=0.05)
+
+    receipt = build_behavior_receipt(
+        target="demo.sh",
+        target_type="shell",
+        verdict=verdict,
+        graph_data=graph_data,
+        parsed_data=parsed,
+        sig_matches=[],
+        temp_patterns=[],
+        yara_matches=[],
+        log_path=str(runtime_log),
+        engine="ebpf",
+    )
+
+    assert receipt["privacy"]["raw_syscalls_included"] is True
+    assert receipt["privacy"]["environment_values_included"] == "not_scanned"
+    assert receipt["privacy"]["secrets_included"] == "not_scanned"
+
+    rendered = render_terminal_receipt(receipt)
+    assert "Raw syscalls included" in rendered
+    assert "YES" in rendered
+    assert "Env values included" in rendered
+    assert "Secrets included" in rendered
+    assert "not scanned" in rendered
+    for line in rendered.splitlines():
+        if "Env values included" in line or "Secrets included" in line:
+            assert "NO" not in line
+    assert "CLEAN" in rendered
 
 
 def test_analyst_report_generation_mocked(monkeypatch):
