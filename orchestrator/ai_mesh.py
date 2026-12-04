@@ -735,29 +735,49 @@ def render_terminal_receipt(receipt: Dict[str, Any]) -> str:
         for t in temps[:3]:
             lines.append(f"    • {t[:WIDTH - 6]}")
 
+    def _fmt_privacy(val: Any) -> str:
+        if val == "not_scanned":
+            return "not scanned"
+        return "YES" if val else "NO"
+
     lines += [
         SEP,
         center("— ARTIFACTS —"),
-        f"  strace_sha256:",
-        f"    {artifacts.get('strace_log_sha256', 'N/A')[:WIDTH - 4]}",
+        f"  {'ebpf_sha256' if sandbox.get('mode') == 'docker-ebpf' else 'strace_sha256'}:",
+        f"    {(artifacts.get('trace_log_sha256') or artifacts.get('strace_log_sha256', 'N/A'))[:WIDTH - 4]}",
         f"  graph_sha256:",
         f"    {artifacts.get('graph_sha256', 'N/A')[:WIDTH - 4]}",
         SEP,
         center("— PRIVACY —"),
-        row("  Raw syscalls included", f"{'YES' if privacy.get('raw_syscalls_included') else 'NO'}  "),
-        row("  Env values included", f"{'YES' if privacy.get('environment_values_included') else 'NO'}  "),
-        row("  Secrets included", f"{'YES' if privacy.get('secrets_included') else 'NO'}  "),
+        row("  Raw syscalls included", f"{_fmt_privacy(privacy.get('raw_syscalls_included'))}  "),
+        row("  Env values included", f"{_fmt_privacy(privacy.get('environment_values_included'))}  "),
+        row("  Secrets included", f"{_fmt_privacy(privacy.get('secrets_included'))}  "),
         THICK,
     ]
 
     # Verdict block — prominent
-    if decision in ("SUSPICIOUS", "MALICIOUS"):
-        verdict_line = center(f"  *** {decision} ***  ")
+    dec_upper = decision.upper()
+    if dec_upper in ("SUSPICIOUS", "MALICIOUS", "NEEDS_REVIEW"):
+        verdict_line = center(f"  *** {dec_upper} ***  ")
     else:
-        verdict_line = center(f"  [ {decision} ]  ")
+        verdict_line = center(f"  [ {dec_upper} ]  ")
 
     lines += [
         verdict_line,
+    ]
+
+    if receipt.get("verdict", {}).get("evidence_ids"):
+        ev_str = ", ".join(receipt["verdict"]["evidence_ids"])
+        lines.append(row("  Evidence IDs", f"{ev_str}  "))
+
+    if (
+        receipt.get("sandbox", {}).get("mode") == "docker-ebpf"
+        and receipt.get("verdict", {}).get("experimental_rf_probability") is not None
+    ):
+        rf_p = receipt["verdict"]["experimental_rf_probability"]
+        lines.append(row("  RF Prob (experimental)", f"{rf_p:.1f}%  "))
+
+    lines += [
         row("  Confidence", f"{confidence * 100:.1f}%  "),
         row("  Review required", f"{'YES' if review else 'NO'}  "),
     ]
@@ -785,6 +805,7 @@ def build_behavior_receipt(
     yara_matches: List[Dict[str, Any]],
     log_path: Optional[str] = None,
     controlled_network: bool = False,
+    engine: str = "strace",
 ) -> Dict[str, Any]:
     """
     Builds a standardized behavior receipt dict conforming to
@@ -857,7 +878,7 @@ def build_behavior_receipt(
     if file_write_count == 0 and events:
         file_write_count = sum(1 for e in events if e.get("type") == "write" or (e.get("type") == "open" and "write" in str(e.get("details", {}).get("flags", ""))))
 
-    external_connect = stats.get("network_conn_count", 0)
+    external_connect = stats.get("external_network_conn_count", stats.get("network_conn_count", 0))
     sensitive_read = stats.get("sensitive_file_count", 0)
 
     # 4. Matched signatures
@@ -875,21 +896,55 @@ def build_behavior_receipt(
     reasons = list(getattr(verdict, "reasons", []))
     reason_str = reasons[0] if reasons else ("suspicious behavior flagged" if is_malicious else "no suspicious footprints flagged")
 
-    # Malicious/suspicious/clean tri-state: is_malicious alone only tells us the
-    # binary RF+severity verdict flipped, not how confident that flip is. Above
-    # MALICIOUS_RISK_THRESHOLD we surface "malicious" instead of downgrading
-    # high-confidence detections to "suspicious" (caution/yellow in the UI).
-    MALICIOUS_RISK_THRESHOLD = 75.0
-    if is_malicious and risk_score >= MALICIOUS_RISK_THRESHOLD:
-        decision = "malicious"
-    elif is_malicious:
-        decision = "suspicious"
+    evidence_ids: List[str] = []
+    rf_prob: Optional[float] = None
+
+    if engine == "ebpf":
+        # Three-state verdict driven by hard evidence
+        if hasattr(verdict, "state"):
+            decision = str(verdict.state).lower()  # "clean", "needs_review", "malicious"
+            evidence_items = getattr(verdict, "evidence", [])
+            evidence_ids = [getattr(e, "id", str(e)) for e in evidence_items]
+            rf_prob = getattr(
+                verdict,
+                "experimental_rf_probability",
+                getattr(verdict, "ml_probability", None),
+            )
+        else:
+            from monitor.verdict import decide
+            v3 = decide(
+                parsed_data,
+                graph_data.get("stats") if graph_data else {},
+                rf_probability=getattr(verdict, "ml_probability", None),
+            )
+            decision = v3.state.lower()
+            evidence_ids = [e.id for e in v3.evidence]
+            rf_prob = v3.experimental_rf_probability
+        review_req = decision in ("needs_review", "malicious")
     else:
-        decision = "clean"
+        # strace path completely unchanged
+        MALICIOUS_RISK_THRESHOLD = 75.0
+        if is_malicious and risk_score >= MALICIOUS_RISK_THRESHOLD:
+            decision = "malicious"
+        elif is_malicious:
+            decision = "suspicious"
+        else:
+            decision = "clean"
+        rf_prob = getattr(verdict, "ml_probability", None)
+        review_req = is_malicious or len(matched_sigs) > 0 or risk_score >= 50.0
     
     # 6. Build final schema
     net_policy = "controlled-network-sinkhole" if controlled_network else "blocked-after-fetch"
-    
+    sandbox_mode = f"docker-{engine}" if engine else "docker-strace"
+    artifacts_block = {
+        "strace_log_sha256": strace_hash,
+        "trace_log_sha256": strace_hash,
+        "graph_sha256": graph_hash,
+        "sarif_sha256": "",
+    }
+    if engine == "ebpf":
+        artifacts_block["ebpf_log_sha256"] = strace_hash
+
     receipt = {
         "schema": "tracetree.behavior_receipt.v1",
         "run_id": f"tracetree-{_uuid.uuid4()}",
@@ -901,16 +956,12 @@ def build_behavior_receipt(
             "artifact_sha256": target_sha
         },
         "sandbox": {
-            "mode": "docker-strace",
+            "mode": sandbox_mode,
             "network_policy": net_policy,
             "timeout_seconds": 30,
             "image_digest": "mock:container-digest-not-resolved"  # placeholder — resolve real digest at build time
         },
-        "artifacts": {
-            "strace_log_sha256": strace_hash,
-            "graph_sha256": graph_hash,
-            "sarif_sha256": ""
-        },
+        "artifacts": artifacts_block,
         "observed_behavior": {
             "process_count": process_count,
             "file_write_count": file_write_count,
@@ -923,12 +974,13 @@ def build_behavior_receipt(
             "decision": decision,
             "confidence": round(risk_score / 100.0, 3),
             "reason": reason_str,
-            "review_required": is_malicious or len(matched_sigs) > 0 or risk_score >= 50.0
+            "review_required": review_req,
+            **({"evidence_ids": evidence_ids, "experimental_rf_probability": round(rf_prob, 2) if rf_prob is not None else None} if engine == "ebpf" else {})
         },
         "privacy": {
-            "raw_syscalls_included": False,
-            "environment_values_included": False,
-            "secrets_included": False
+            "raw_syscalls_included": bool(log_path and Path(log_path).exists()),
+            "environment_values_included": "not_scanned",
+            "secrets_included": "not_scanned",
         }
     }
     return receipt

@@ -16,7 +16,7 @@ import json
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-from monitor.utils import BENIGN_BINARIES, KNOWN_SAFE_NETWORKS, is_sensitive_path, is_secret_path
+from monitor.utils import BENIGN_BINARIES, KNOWN_SAFE_NETWORKS, is_external_connect, is_sensitive_path, is_secret_path
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +76,10 @@ def match_signatures(
           - evidence: list of event descriptions that triggered the match
           - matched_events: list of the actual event dicts
     """
-    events = parsed_data.get("events", [])
+    events = [
+        e for e in parsed_data.get("events", [])
+        if e.get("phase") != "pre_exec"
+    ]
     flags = parsed_data.get("flags", [])
     network_dests = parsed_data.get("network_destinations", [])
 
@@ -246,11 +249,7 @@ def _check_sequence_condition(
     details = event.get("details", {})
 
     if condition == "external":
-        if evt_type == "connect":
-            cat = details.get("category", "") if isinstance(details, dict) else ""
-            # Any connection that isn't to a known-safe registry counts as external
-            return cat != "safe_registry"
-        return False
+        return is_external_connect(event)
 
     if condition == "shell":
         if evt_type == "execve":
@@ -374,8 +373,8 @@ def _check_network_patterns(
 
     if not required_ports and not known_hosts:
         # No network rules means "any external connection" suffices
-        # Check if there's at least one connect event
-        connect_events = [e for e in events if e["type"] == "connect"]
+        # Check if there's at least one external connect event (excludes unix/loopback/safe_registry)
+        connect_events = [e for e in events if is_external_connect(e)]
         if connect_events:
             return {
                 "evidence": [f"Outbound connection: {e['target']}" for e in connect_events[:3]],

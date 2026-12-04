@@ -10,9 +10,8 @@ import re
 import math
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Generator, Tuple
-from monitor.yara import SCAN_EXCLUDE_EXTENSIONS, SCAN_EXCLUDE_DIRS
 from typing import List, Dict, Any, Generator
+from monitor.yara import SCAN_EXCLUDE_EXTENSIONS, SCAN_EXCLUDE_DIRS, SELF_SCAN_EXCLUDE_DIRS
 
 log = logging.getLogger(__name__)
 
@@ -191,28 +190,43 @@ def scan_file_for_secrets(file_path: Path, skip_yara: bool = True) -> Generator[
 def scan_directory(root_path: Path, ignore_git: bool = True) -> List[Dict[str, Any]]:
     """Recursively scan a directory for secrets and malicious patterns."""
     results = []
-    ignored_dirs = {'.git', 'venv', 'traceenv', 'node_modules', '__pycache__', '.ruff_cache', '.vscode', 'logs', 'mascot', 'cascade_analyzer.egg-info', 'dist', 'build'} | SCAN_EXCLUDE_DIRS
+    root_path = Path(root_path)
     ignored_files = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'}
-    
+
+    # Detect if we are scanning the TraceTree codebase itself; extended directory
+    # exclusions are scoped strictly to self-scans so third-party node_modules,
+    # .venv, dist, build, and tests directories are never hidden from inspection.
+    is_tracetree_self_scan = (root_path / "pyproject.toml").is_file() and (root_path / "cli.py").is_file()
+    internal_self_dirs = {
+        'monitor', 'tests', 'test_targets', 'samples',
+        'vulnerable-mcp-servers-lab', 'scripts', 'macapp'
+    }
+    effective_excludes = set(SCAN_EXCLUDE_DIRS)
+    if not ignore_git:
+        effective_excludes.discard('.git')
+    if is_tracetree_self_scan:
+        effective_excludes |= SELF_SCAN_EXCLUDE_DIRS | internal_self_dirs
+
     # 1. Optimized File Walk
     files_to_scan = []
     for root, dirs, files in os.walk(root_path):
-        # Prune ignored directories in-place
-        dirs[:] = [d for d in dirs if d not in ignored_dirs]
-        
+        # Prune excluded directories in-place
+        dirs[:] = [d for d in dirs if d not in effective_excludes]
+
         for fname in files:
             if fname in ignored_files:
                 continue
-                
+
             fpath = Path(root) / fname
-            # Skip non-source files and large files
+            # Skip non-source files and large files for line-based secret/heuristic scan
             if fpath.suffix.lower() in ['.log', '.pkl', '.exe', '.dmg', '.zip', '.tar', '.gz', '.gif', '.pdf', '.ico'] or fpath.suffix.lower() in SCAN_EXCLUDE_EXTENSIONS:
                 continue
-                
-            # Skip if any parent directory is excluded
-            if any(part in SCAN_EXCLUDE_DIRS for part in fpath.parts):
+
+            # Skip only when relative path components match scoped exclusions
+            rel_parts = fpath.relative_to(root_path).parts[:-1]
+            if any(part in effective_excludes for part in rel_parts):
                 continue
-                
+
             try:
                 if fpath.stat().st_size > 1024 * 1024:
                     continue
@@ -220,44 +234,34 @@ def scan_directory(root_path: Path, ignore_git: bool = True) -> List[Dict[str, A
             except OSError:
                 continue
 
-    # 2. Batch YARA Scan (Huge performance gain)
-    # We pass the collected files directly to the YARA engine if possible, 
-    # but the current monitor.yara.scan_with_yara expects a directory.
-    # To fix this properly, we'll scan the files one-by-one but we'll 
-    # ignore the monitor directory itself to avoid self-flagging.
-    
-    # Self-exclusion: Don't let the scanner report on its own rules
-    source_files = [f for f in files_to_scan if 'monitor' not in f.parts]
-
-    for fpath in source_files:
+    # 2. Batch Heuristics & YARA Scan
+    for fpath in files_to_scan:
         # Run static heuristics (fast)
         for finding in scan_file_for_secrets(fpath, skip_yara=True):
             finding["file_path"] = str(fpath)
             results.append(finding)
 
-    # Run YARA on the same list of source files
+    # Run YARA using matching scoped directory exclusions
     try:
-        # Optimization: Scan the root but filter results aggressively
-        yara_matches = scan_with_yara(package_dir=str(root_path))
+        yara_matches = scan_with_yara(package_dir=str(root_path), exclude_dirs=effective_excludes)
         for m in yara_matches:
             f_path = Path(m["file_path"])
-            
-            # 1. Filter out ignored dirs
-            if any(part in ignored_dirs for part in f_path.parts):
+            try:
+                rel_parts = f_path.relative_to(root_path).parts[:-1]
+            except ValueError:
+                rel_parts = ()
+
+            if any(part in effective_excludes for part in rel_parts):
                 continue
-            
-            # 2. Filter out self-flagging
-            if 'monitor' in f_path.parts:
-                continue
-            
-            # 3. Filter out non-source files that YARA might have walked
+
+            # Filter out non-source files that YARA might walk in general scans
             if f_path.suffix.lower() in ['.png', '.jpg', '.jpeg', '.gif', '.pdf', '.ico', '.svg', '.json', '.sql', '.db']:
                 continue
-                
-            # 4. Filter out common noise in documentation
+
+            # Filter out common noise in documentation during self/repo scans
             if f_path.name in ['README.md', '.gitignore', 'TECH_REFERENCE.md', 'LICENSE', 'AGENTS.md', 'TABIB_AUDIT_REPORT.md', 'TEST_SCRIPT.md']:
                 continue
-                
+
             results.append({
                 "file_path": str(f_path),
                 "line_number": 0,
@@ -268,5 +272,5 @@ def scan_directory(root_path: Path, ignore_git: bool = True) -> List[Dict[str, A
             })
     except Exception as e:
         log.debug(f"Batch YARA scan failed: {e}")
-                
+
     return results

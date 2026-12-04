@@ -5,8 +5,14 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any, List
 import uuid
 import os
-import pty
-import fcntl
+try:
+    import pty
+    import fcntl
+    _HAS_PTY = True
+except ImportError:
+    pty = None
+    fcntl = None
+    _HAS_PTY = False
 import json
 import re
 import select
@@ -100,6 +106,7 @@ class AnalysisResult(BaseModel):
     verdict: Optional[str] = None
     confidence_score: Optional[float] = None
     error: Optional[str] = None
+    yara_matches: Optional[List[Dict[str, Any]]] = None
 
 
 class LLMSetupRequest(BaseModel):
@@ -272,18 +279,35 @@ def run_real_analysis(analysis_id: str, package_name: str, target_type: str, env
         # 2. Parsing
         parsed = parse_strace_log(log_path)
 
-        # 3. Graphing
+        # 3. YARA Static Scan (using quarantine sidecar if present)
+        from monitor.yara import scan_with_yara
+        from pathlib import Path as _Path
+        _qdir_sidecar = _Path(log_path).with_suffix(".qdir")
+        _quarantine_dir = _qdir_sidecar.read_text(encoding="utf-8").strip() if _qdir_sidecar.exists() else None
+        yara_matches = scan_with_yara(log_path=log_path, package_dir=_quarantine_dir)
+
+        # 4. Graphing
         graph = build_cascade_graph(parsed)
 
-        # 4. ML Detection
+        # 5. ML Detection
         is_malicious, confidence = detect_anomaly(graph, parsed)
+
+        # 6. Static YARA Verdict Fusion
+        critical_yara = [m for m in yara_matches if m.get("severity") in ("critical", "high")]
+        current_risk = confidence.risk_score if hasattr(confidence, "risk_score") else float(confidence)
+        if critical_yara:
+            is_malicious = True
+            confidence_score = max(current_risk, 95.0)
+        else:
+            confidence_score = current_risk
 
         # Update DB
         mock_db[analysis_id].update({
             "status": "completed",
             "verdict": "MALICIOUS" if is_malicious else "CLEAN",
-            "confidence_score": confidence,
-            "graph": graph  # Store for later retrieval
+            "confidence_score": confidence_score,
+            "graph": graph,  # Store for later retrieval
+            "yara_matches": yara_matches,
         })
 
     except Exception as e:
@@ -418,6 +442,33 @@ async def execute_command(request: CommandRequest, api_key: str = Depends(verify
             "COLUMNS": "120",
             "LINES": "40",
         }
+        if not _HAS_PTY:
+            # Cross-platform fallback for Windows or systems without pty/fcntl
+            proc = subprocess.Popen(
+                argv,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                text=True,
+                bufsize=1,
+            )
+            last_output = time.time()
+            if proc.stdout:
+                for line in iter(proc.stdout.readline, ""):
+                    clean = _strip_ansi(line).rstrip()
+                    if clean:
+                        yield f"data: {clean}\n\n"
+                        last_output = time.time()
+                    elif time.time() - last_output > 3:
+                        yield "data: ...\n\n"
+                        last_output = time.time()
+                proc.stdout.close()
+            proc.wait()
+            yield f"data: --- FINISHED (exit {proc.returncode}) ---\n\n"
+            return
+
         master_fd, slave_fd = pty.openpty()
         proc = subprocess.Popen(
             argv,

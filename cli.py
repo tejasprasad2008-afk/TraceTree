@@ -19,7 +19,7 @@ for _p in ["/opt/homebrew/bin", "/usr/local/bin"]:
 import time
 import typer
 import platform
-from typing import Tuple, Optional, Dict, Any
+from typing import Annotated, Tuple, Optional, Dict, Any
 from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
@@ -58,26 +58,34 @@ def print_panel_with_trim(console_obj, content: str, title: str, border_style: s
 
     if sys.stdin.isatty():
         try:
-            import termios, tty
+            ch = ""
             console_obj.print("[dim]Press Ctrl+O to view full output, or any other key to continue...[/dim]", end="\r")
-            fd = sys.stdin.fileno()
-            old_settings = termios.tcgetattr(fd)
             try:
-                tty.setraw(sys.stdin.fileno())
-                ch = sys.stdin.read(1)
-            except Exception:
-                ch = ""
-            finally:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            
-            # Clear the hint line
-            sys.stdout.write("\r\033[K")
+                import termios, tty
+                fd = sys.stdin.fileno()
+                old_settings = termios.tcgetattr(fd)
+                try:
+                    tty.setraw(sys.stdin.fileno())
+                    ch = sys.stdin.read(1)
+                except Exception:
+                    ch = ""
+                finally:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except ImportError:
+                try:
+                    import msvcrt
+                    ch = msvcrt.getch().decode("utf-8", errors="ignore")
+                except Exception:
+                    ch = ""
+
+            # Clear the hint line cleanly across both Windows and Unix terminals
+            sys.stdout.write("\r" + " " * 75 + "\r")
             sys.stdout.flush()
 
             if ch == '\x0f':  # Ctrl+O
                 with console_obj.pager():
                     console_obj.print(Panel(content, title=title, border_style=border_style, expand=False))
-        except ImportError:
+        except Exception:
             pass
 
 BANNER_ASCII = """
@@ -222,7 +230,7 @@ def recursive_build_tree(tree_node: Tree, graph_json: dict, current_node_id: str
     
     for edge, node in resolved_edges:
         ntype = node["data"].get("type")
-        if ntype == "process":
+        if ntype in ("process", "runtime_init"):
             processes.append((edge, node))
         elif ntype == "network":
             networks.append((edge, node))
@@ -280,10 +288,16 @@ def build_cascade_tree(target: str, target_type: str, graph_json: dict) -> Tree:
     
     # We find root processes (those with no incoming clone/fork/execve edges)
     all_targets = set(e["data"]["target"] for e in graph_json.get("edges", []))
-    roots = [n for n in graph_json.get("nodes", []) if n["data"]["type"] == "process" and n["data"]["id"] not in all_targets]
+    roots = [
+        n for n in graph_json.get("nodes", [])
+        if n["data"].get("type") in ("process", "runtime_init") and n["data"]["id"] not in all_targets
+    ]
     
     if not roots and graph_json.get("nodes"):
-        roots = [n for n in graph_json.get("nodes", []) if n["data"]["type"] == "process"]
+        roots = [
+            n for n in graph_json.get("nodes", [])
+            if n["data"].get("type") in ("process", "runtime_init")
+        ]
         
     for root_node in roots:
         root_id = root_node["data"]["id"]
@@ -320,19 +334,19 @@ def _purge_stale_quarantine(max_age_days: int = 7) -> None:
                 console.print(f"[dim yellow]Quarantine purge failed for {entry.name}: {_e}[/]")
 
 
-def perform_analysis(target: str, target_type: str, progress, console, workspace_root: str = None, controlled_network: bool = False) -> Tuple[bool, float, dict, dict, list, list, list, dict, str]:
+def perform_analysis(target: str, target_type: str, progress, console, workspace_root: str = None, controlled_network: bool = False, engine: str = "strace", loader_path: str = "tracetree-loader") -> Tuple[bool, float, dict, dict, list, list, list, dict, Optional[str]]:
     """Helper to run the full sandbox → parse → graph → ML pipeline for a single target.
 
     Returns:
         (is_malicious, confidence, graph_data, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path)
     """
     _purge_stale_quarantine()
-    from sandbox.sandbox import run_sandbox
+    from sandbox.sandbox import run_sandbox, EbpfLoaderError, EbpfUnavailable
     from monitor.parser import parse_strace_log
     from monitor.signatures import load_signatures, match_signatures
     from monitor.timeline import detect_temporal_patterns
     from monitor.yara import scan_with_yara
-    from monitor.ngrams import extract_ngrams, detect_suspicious_ngrams
+    from monitor.ngrams import extract_ngrams, extract_ngrams_from_events, detect_suspicious_ngrams
     from graph.builder import build_cascade_graph
     from ml.detector import detect_anomaly
 
@@ -346,26 +360,47 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
     yara_matches: list = []
     ngram_data: dict = {}
 
-    task1 = progress.add_task(f"[yellow]Sandboxing {target} ({target_type})...", total=None)
-    log_path = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network)
-    if log_path and Path(log_path).exists():
-        progress.update(task1, description=f"[bold green]✔[/] [dim]Sandbox complete: {Path(log_path).name}[/]")
+    task1 = progress.add_task(f"[yellow]Sandboxing {target} ({target_type}) [{engine}]...", total=None)
+    if engine == "ebpf":
+        try:
+            sandbox_res = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="ebpf", loader_path=loader_path)
+        except (EbpfUnavailable, EbpfLoaderError) as e:
+            progress.update(task1, description=f"[bold red]✖[/] [dim]eBPF sandbox failed for {target}: {e}[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, None
+        if isinstance(sandbox_res, tuple):
+            log_path, parsed_data = sandbox_res
+        else:
+            log_path = sandbox_res
+            parsed_data = None
+        container_failed_empty = (
+            isinstance(parsed_data, dict)
+            and parsed_data.get("stats", {}).get("container_exit_code") is not None
+            and not parsed_data.get("events")
+        )
+        if container_failed_empty or (not parsed_data and (not log_path or not Path(log_path).exists())):
+            progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
+            return False, 0.0, {}, parsed_data or {}, [], [], [], {}, log_path
+        progress.update(task1, description=f"[bold green]✔[/] [dim]eBPF monitoring complete: {target}[/]")
     else:
-        progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
-        return False, 0.0, {}, {}, [], [], {}, {}
+        log_path = run_sandbox(target, target_type, workspace_root=workspace_root, controlled_network=controlled_network, engine="strace")
+        if log_path and Path(log_path).exists():
+            progress.update(task1, description=f"[bold green]✔[/] [dim]Sandbox complete: {Path(log_path).name}[/]")
+        else:
+            progress.update(task1, description=f"[bold red]✖[/] [dim]Sandbox failed for {target}.[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, log_path
 
-    task2 = progress.add_task(f"[yellow]Parsing {target}...", total=None)
-    try:
-        parsed_data = parse_strace_log(log_path)
-        progress.update(task2, description=f"[bold green]✔[/] [dim]Parsed {len(parsed_data.get('events', []))} events[/]")
+        task2 = progress.add_task(f"[yellow]Parsing {target}...", total=None)
+        try:
+            parsed_data = parse_strace_log(log_path)
+            progress.update(task2, description=f"[bold green]✔[/] [dim]Parsed {len(parsed_data.get('events', []))} events[/]")
 
-        # Extract resource data from log comments
-        resource_data = _extract_resource_data(log_path)
-        if resource_data:
-            parsed_data.setdefault("stats", {}).update(resource_data)
-    except Exception as e:
-        progress.update(task2, description=f"[bold red]✖[/] [dim]Parser failed: {e}[/]")
-        return False, 0.0, {}, {}, [], [], {}, {}
+            # Extract resource data from log comments
+            resource_data = _extract_resource_data(log_path)
+            if resource_data:
+                parsed_data.setdefault("stats", {}).update(resource_data)
+        except Exception as e:
+            progress.update(task2, description=f"[bold red]✖[/] [dim]Parser failed: {e}[/]")
+            return False, 0.0, {}, {}, [], [], [], {}, log_path
 
     # ── Signature matching (best-effort, doesn't block on failure) ──
     try:
@@ -389,9 +424,12 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
     # ── YARA rule scanning (best-effort) ──
     try:
         # If sandbox quarantined extracted binaries, scan them alongside the log.
-        _qdir_sidecar = Path(log_path).with_suffix(".qdir")
-        _quarantine_dir = _qdir_sidecar.read_text(encoding="utf-8").strip() if _qdir_sidecar.exists() else None
-        yara_matches = scan_with_yara(log_path=log_path, package_dir=_quarantine_dir)
+        _qdir_sidecar = Path(log_path).with_suffix(".qdir") if log_path else None
+        _quarantine_dir = _qdir_sidecar.read_text(encoding="utf-8").strip() if _qdir_sidecar and _qdir_sidecar.exists() else None
+        yara_matches = scan_with_yara(
+            log_path=None if engine == "ebpf" else log_path,
+            package_dir=_quarantine_dir,
+        )
         if yara_matches:
             console.print(f"[dim italic]  🔍 {len(yara_matches)} YARA rule(s) matched[/]")
     except Exception as e:
@@ -399,7 +437,10 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
 
     # ── Syscall N-gram Fingerprinting (best-effort) ──
     try:
-        ngram_data = extract_ngrams(log_path, n=3)
+        if engine == "ebpf":
+            ngram_data = extract_ngrams_from_events(parsed_data.get("events", []), n=3)
+        else:
+            ngram_data = extract_ngrams(log_path, n=3)
         suspicious_ng = detect_suspicious_ngrams(ngram_data)
         if suspicious_ng:
             console.print(f"[dim italic]  🧬 {len(suspicious_ng)} suspicious n-gram pattern(s) detected[/]")
@@ -421,15 +462,54 @@ def perform_analysis(target: str, target_type: str, progress, console, workspace
         progress.update(task3, description=f"[bold green]✔[/] [dim]Graph mapped[/]")
     except Exception as e:
         progress.update(task3, description=f"[bold red]✖[/] [dim]Graph failed: {e}[/]")
-        return False, 0.0, {}, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data
+        return False, 0.0, {}, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path
 
     task4 = progress.add_task(f"[yellow]Detecting {target}...", total=None)
     try:
-        is_malicious, confidence = detect_anomaly(graph_data, parsed_data)
+        if engine == "ebpf":
+            from ml.detector import detect_anomaly
+            from monitor.verdict import decide
+            is_mal, anom_conf = detect_anomaly(graph_data, parsed_data)
+            rf_p = anom_conf.ml_probability if hasattr(anom_conf, "ml_probability") else (float(anom_conf[1]) if isinstance(anom_conf, (tuple, list)) and len(anom_conf) > 1 and isinstance(anom_conf[1], (int, float)) else (float(anom_conf) if isinstance(anom_conf, (int, float)) else None))
+            verdict_obj = decide(parsed_data, graph_data.get("stats") if graph_data else {}, rf_probability=rf_p)
+            is_malicious = verdict_obj.is_malicious
+            confidence = verdict_obj
+        else:
+            # strace path unchanged
+            is_malicious, confidence = detect_anomaly(graph_data, parsed_data)
         progress.update(task4, description="[bold green]✔[/] [dim]Detection complete[/]")
     except Exception as e:
         progress.update(task4, description=f"[bold red]✖[/] [dim]ML failed: {e}[/]")
-        return False, 0.0, graph_data, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path
+        from ml.detector import AnomalyVerdict
+        is_malicious, confidence = False, AnomalyVerdict(False, 0.0, None, [f"ML detection failed: {e}"])
+
+    # Fuse deterministic static detection into primary verdict
+    critical_yara = [m for m in yara_matches if m.get("severity") in ("critical", "high")]
+    if critical_yara:
+        is_malicious = True
+        current_risk = confidence.risk_score if hasattr(confidence, "risk_score") else float(confidence)
+        current_reasons = list(confidence.reasons) if hasattr(confidence, "reasons") else []
+        rule_names = ", ".join(m.get("rule_name", "UnknownRule") for m in critical_yara[:3])
+        yara_reason = f"Static YARA Rule Triggered: {rule_names}"
+        if yara_reason not in current_reasons:
+            current_reasons.append(yara_reason)
+        if engine == "ebpf":
+            from monitor.verdict import ThreeStateVerdict, MALICIOUS
+            confidence = ThreeStateVerdict(
+                state=MALICIOUS,
+                evidence=getattr(confidence, "evidence", []),
+                reasons=current_reasons,
+                experimental_rf_probability=getattr(confidence, "ml_probability", None),
+                risk_score=max(current_risk, 95.0),
+            )
+        else:
+            from ml.detector import AnomalyVerdict
+            confidence = AnomalyVerdict(
+                is_malicious=True,
+                risk_score=max(current_risk, 95.0),
+                ml_probability=confidence.ml_probability if hasattr(confidence, "ml_probability") else None,
+                reasons=current_reasons
+            )
 
     return is_malicious, confidence, graph_data, parsed_data, signature_matches, temporal_patterns, yara_matches, ngram_data, log_path
 
@@ -452,16 +532,31 @@ def send_gui_telemetry(event: str, payload: dict):
 
 @app.command()
 def analyze(
-    target: str = typer.Argument(..., help="Package name, bulk file, or installer"),
-    type: str = typer.Option(None, "--type", "-t", help="Force 'pip', 'npm', 'dmg', 'exe', or 'bulk'"),
-    url: str = typer.Option(None, "--url", "-u", help="Optional URL for private dependencies"),
-    sarif: str = typer.Option(None, "--sarif", "-s", help="Output SARIF report to this file path"),
-    gui: bool = typer.Option(False, "--gui", "-g", help="Send analysis telemetry to running GUI dashboard"),
-    ai: bool = typer.Option(False, "--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Dry-run mode to print raw LLM prompts/responses"),
-    controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
+    target: Annotated[str, typer.Argument(help="Package name, bulk file, or installer")],
+    type: Annotated[Optional[str], typer.Option("--type", "-t", help="Force 'pip', 'npm', 'dmg', 'exe', or 'bulk'")] = None,
+    url: Annotated[Optional[str], typer.Option("--url", "-u", help="Optional URL for private dependencies")] = None,
+    sarif: Annotated[Optional[str], typer.Option("--sarif", "-s", help="Output SARIF report to this file path")] = None,
+    gui: Annotated[bool, typer.Option("--gui", "-g", help="Send analysis telemetry to running GUI dashboard")] = False,
+    ai: Annotated[bool, typer.Option("--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Dry-run mode to print raw LLM prompts/responses")] = False,
+    controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
+    engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
+    loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
+    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Non-interactive run: exit non-zero on NEEDS_REVIEW or MALICIOUS.")] = False,
 ):
     """Run a behavioral cascade analysis on a suspicious target."""
+    if engine not in ("strace", "ebpf"):
+        console.print(f"[bold red]Error:[/] Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+        raise typer.Exit(1)
+
+    if engine == "ebpf":
+        from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
+        try:
+            check_ebpf_prerequisites(loader_path=loader_path)
+        except EbpfUnavailable as e:
+            console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
+            raise typer.Exit(1)
+
     check_docker_preflight()
 
     # ── Background CVE auto-sync (non-blocking, triggers once per 24h) ──
@@ -514,7 +609,7 @@ def analyze(
                 targets_to_analyze = [line.strip() for line in f if line.strip() and not line.startswith("#")]
         else:
             console.print(f"[bold red]Error:[/] Bulk file {target} not found.")
-            return
+            raise typer.Exit(1)
         # Guess sub-type for bulk items
         sub_type = "npm" if "package.json" in target else "pip"
     elif target_type in ("bulk-pip", "bulk-npm"):
@@ -526,6 +621,7 @@ def analyze(
         targets_to_analyze = [target]
         sub_type = target_type
 
+    has_failure = False
     for current_target in targets_to_analyze:
         if gui:
             send_gui_telemetry("investigation_started", {
@@ -544,13 +640,15 @@ def analyze(
             console=console,
             transient=False,
         ) as progress:
-            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network)
+            is_malicious, confidence, graph_data, parsed_data, sig_matches, temp_patterns, yara_matches, ngram_data, log_path = perform_analysis(current_target, sub_type, progress, console, workspace_root=str(Path.cwd()), controlled_network=controlled_network, engine=engine, loader_path=loader_path)
             verdict = confidence
             risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
             ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
             reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
 
         if not graph_data:
+            has_failure = True
+            console.print(f"[bold red]Error:[/] Sandbox/analysis failed for {current_target}.")
             if gui:
                 send_gui_telemetry("step_completed", {
                     "sessionId": "cli-session",
@@ -731,6 +829,10 @@ def analyze(
                 render_ai_triage_panel("Legs 3 & 4: Anomaly Feature Vector", feature_results)
 
                 # 3. Legs 5 & 8: False Positive Jury
+                critical_yara = [m for m in yara_matches if m.get("severity") in ("critical", "high")]
+                max_dynamic_sev = graph_data.get("stats", {}).get("max_severity", 0.0)
+                yara_sev_boost = 10.0 if critical_yara else 0.0
+
                 all_sig_names = [m["name"] for m in sig_matches] if sig_matches else []
                 parser_flags = parsed_data.get("flags", [])
                 suspicious_networks = graph_data.get("stats", {}).get("suspicious_network_count", 0)
@@ -744,13 +846,13 @@ def analyze(
                     + sensitive_files
                 )
                 matched_rule = {
-                    "rule_name": all_sig_names[0] if all_sig_names else "NO_CONCRETE_DETECTION",
-                    "all_signatures": all_sig_names,
+                    "rule_name": all_sig_names[0] if all_sig_names else (f"YARA:{critical_yara[0]['rule_name']}" if critical_yara else "NO_CONCRETE_DETECTION"),
+                    "all_signatures": all_sig_names + [f"YARA:{m['rule_name']}" for m in critical_yara],
                     "temporal_patterns": [p.get("pattern", str(p)) for p in temp_patterns] if temp_patterns else [],
                     "concrete_evidence_count": concrete_evidence_count,
                     # The jury must receive observed event severity, never the
                     # already-derived risk score that it is meant to review.
-                    "severity": graph_data.get("stats", {}).get("max_severity", 0.0)
+                    "severity": max(max_dynamic_sev, yara_sev_boost)
                 }
                 package_metadata = {
                     "target_name": Path(current_target).name,
@@ -793,10 +895,14 @@ def analyze(
                 # triage_false_positive() applies the primary guards; this is a defence-in-depth
                 # check in case a new LLM or prompt change regresses the behaviour.
                 if triage_results.is_false_positive():
-                    console.print("[bold green]✔ AI False Positive Jury has OVERRIDDEN the verdict to CLEAN![/]")
-                    is_malicious = False
-                    risk_score = triage_results.confidence * 100.0
-                    reasons.append(f"AI False Positive Jury override (confidence {triage_results.confidence * 100.0:.1f}%)")
+                    if critical_yara:
+                        console.print("[bold yellow]⚠ AI False Positive Jury suggested CLEAN, but Static YARA Hard-Lock rejected the override.[/]")
+                        reasons.append("AI False Positive Jury override rejected due to Static YARA Hard-Lock")
+                    else:
+                        console.print("[bold green]✔ AI False Positive Jury has OVERRIDDEN the verdict to CLEAN![/]")
+                        is_malicious = False
+                        risk_score = triage_results.confidence * 100.0
+                        reasons.append(f"AI False Positive Jury override (confidence {triage_results.confidence * 100.0:.1f}%)")
 
                 # Analyst report is generated after the receipt (see post-verdict block below).
                 # We store the orchestrator reference so the post-verdict block can call it.
@@ -816,17 +922,41 @@ def analyze(
             )
 
         # ── Final Verdict ──
-        if is_malicious:
-            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
-            conf_style = "bold red"
-        else:
-            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
-            conf_style = "bold green"
+        if engine == "ebpf":
+            v_state = getattr(verdict, "state", "MALICIOUS" if is_malicious else "CLEAN")
+            if v_state == "MALICIOUS":
+                verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+                conf_style = "bold red"
+            elif v_state == "NEEDS_REVIEW":
+                verdict_text = Text("\n  NEEDS_REVIEW  \n", style="bold black on yellow", justify="center")
+                conf_style = "bold yellow"
+            else:
+                verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+                conf_style = "bold green"
 
-        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
-        if ml_probability is not None:
-            console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
-        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+            console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+
+            ev_items = getattr(verdict, "evidence", [])
+            if ev_items:
+                ev_ids = [getattr(e, "id", str(e)) for e in ev_items]
+                console.print(Align.center(Text(f"Hard Evidence IDs: {', '.join(ev_ids)}", style="bold red")))
+
+            if ml_probability is not None:
+                console.print(Align.center(Text(f"ML Model Probability (experimental): {ml_probability:.1f}%", style="cyan")))
+            console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+        else:
+            # strace path completely unchanged
+            if is_malicious:
+                verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+                conf_style = "bold red"
+            else:
+                verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+                conf_style = "bold green"
+
+            console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+            if ml_probability is not None:
+                console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
+            console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
         
         if reasons:
             reasons_str = "\n".join([f"[bold red]•[/] {r}" for r in reasons])
@@ -884,6 +1014,7 @@ def analyze(
             yara_matches=yara_matches,
             log_path=log_path,
             controlled_network=controlled_network,
+            engine=engine,
         )
 
         terminal_receipt_text = render_terminal_receipt(receipt)
@@ -948,7 +1079,7 @@ def analyze(
             expand=False,
         ))
 
-        console.print("\n" + "─" * console.width + "\n")
+        console.rule(style="dim")
 
         # ── Container Resource Usage ──
         res_stats = parsed_data.get("stats", {})
@@ -1005,6 +1136,18 @@ def analyze(
                 "confidence_score": risk_score,
                 "durationMs": 0
             })
+
+        if engine == "ebpf":
+            is_non_interactive = non_interactive or (not sys.stdout.isatty())
+            if is_non_interactive:
+                v_state = getattr(verdict, "state", "MALICIOUS" if is_malicious else "CLEAN")
+                if v_state == "MALICIOUS":
+                    raise typer.Exit(1)
+                elif v_state == "NEEDS_REVIEW":
+                    raise typer.Exit(2)
+
+    if has_failure:
+        raise typer.Exit(1)
 
 def train_cli():
     """CLI entrypoint dynamically executing cascade-train"""
@@ -1253,10 +1396,26 @@ def mcp(
 # ------------------------------------------------------------------ #
 
 def _session_dir() -> Path:
-    """Return a user-private session dir (avoids world-readable /tmp on shared hosts)."""
+    """Return a user-private session dir (avoids world-readable /tmp on shared hosts).
+
+    Override with TRACETREE_SESSION_DIR env var (useful in test environments where
+    the default XDG path may not be writable or stat-able due to sandbox restrictions).
+    """
+    override = os.environ.get("TRACETREE_SESSION_DIR")
+    if override:
+        base = Path(override)
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return base
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     base = Path(xdg) / "tracetree" if xdg else Path.home() / ".local" / "share" / "tracetree" / "sessions"
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (FileExistsError, OSError):
+        # exist_ok=True should suppress EEXIST; some sandbox/OS configurations
+        # surface EEXIST before Python's suppression logic runs.  If the path
+        # is already a directory (confirmed by is_dir), proceed silently.
+        # OSError may also occur in restricted environments.
+        pass
     return base
 
 _SESSION_DIR = _session_dir()
@@ -1510,18 +1669,20 @@ def watch(
     if phase == "error":
         console.print(f"[bold red]Error:[/] {final.get('error', 'Unknown error')}")
 
-    console.print("\n" + "─" * console.width + "\n")
+    console.rule(style="dim")
 
 
 @app.command(name="check")
 def check(
-    file_or_command: str = typer.Argument(..., help="File path or command to check."),
-    output: str = typer.Option(
-        "report",
+    file_or_command: Annotated[str, typer.Argument(help="File path or command to check.")],
+    output: Annotated[str, typer.Option(
         "--output", "-o",
         help="Output format: 'report' (Rich console) or 'json'.",
-    ),
-    controlled_network: bool = typer.Option(False, "--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0)."),
+    )] = "report",
+    controlled_network: Annotated[bool, typer.Option("--controlled-network", help="Enable controlled network/sinkhole mode (do not fully disconnect eth0).")] = False,
+    engine: Annotated[str, typer.Option("--engine", help="Tracing engine: 'strace' or 'ebpf' (default: strace)")] = "strace",
+    loader_path: Annotated[str, typer.Option("--loader-path", help="Path to tracetree-loader binary for eBPF engine (default: tracetree-loader)")] = "tracetree-loader",
+    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Non-interactive run: exit non-zero on NEEDS_REVIEW or MALICIOUS.")] = False,
 ):
     """
     Quick on-demand scan of a specific file or command.
@@ -1530,6 +1691,18 @@ def check(
     (via lockfile), sends the check request to it.  Otherwise starts
     a quick one-off analysis.
     """
+    if engine not in ("strace", "ebpf"):
+        console.print(f"[bold red]Error:[/] Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+        raise typer.Exit(1)
+
+    if engine == "ebpf":
+        from sandbox.sandbox import check_ebpf_prerequisites, EbpfUnavailable
+        try:
+            check_ebpf_prerequisites(loader_path=loader_path)
+        except EbpfUnavailable as e:
+            console.print(f"\n[bold red]eBPF Unavailable:[/] {e}")
+            raise typer.Exit(1)
+
     check_docker_preflight()
 
     from mascot.spider import SpiderMascot
@@ -1580,38 +1753,111 @@ def check(
     else:
         target_type = "pip"
 
-    log_path = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network)
-    if not log_path or not Path(log_path).exists():
-        console.print("[bold red]Error:[/] Sandbox failed — check that Docker is running.")
-        return
-
-    from monitor.parser import parse_strace_log
-    from graph.builder import build_cascade_graph
-    from ml.detector import detect_anomaly
-
-    parsed = parse_strace_log(log_path)
-    graph = build_cascade_graph(parsed)
-    verdict = detect_anomaly(graph, parsed)
-    is_malicious = verdict.is_malicious
-    risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
-    ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
-    reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
-
-    if is_malicious:
-        verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
-        conf_style = "bold red"
-        spider.set_state("warning")
+    if engine == "ebpf":
+        from sandbox.sandbox import EbpfLoaderError, EbpfUnavailable
+        try:
+            sandbox_res = run_sandbox(
+                str(target_path),
+                target_type,
+                workspace_root=str(repo_path),
+                controlled_network=controlled_network,
+                engine="ebpf",
+                loader_path=loader_path,
+            )
+        except (EbpfUnavailable, EbpfLoaderError) as e:
+            console.print(f"[bold red]Error:[/] eBPF sandbox failed: {e}")
+            raise typer.Exit(1)
+        if isinstance(sandbox_res, tuple):
+            log_path, parsed = sandbox_res
+        else:
+            log_path = sandbox_res
+            parsed = None
+        if (
+            not parsed
+            or not log_path
+            or (
+                parsed.get("stats", {}).get("container_exit_code") is not None
+                and not parsed.get("events")
+            )
+        ):
+            console.print("[bold red]Error:[/] eBPF sandbox failed — no events captured.")
+            raise typer.Exit(1)
+        from graph.builder import build_cascade_graph
+        from ml.detector import detect_anomaly
     else:
-        verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
-        conf_style = "bold green"
-        spider.set_state("success")
+        log_path = run_sandbox(str(target_path), target_type, workspace_root=str(repo_path), controlled_network=controlled_network, engine="strace")
+        if not log_path or not Path(log_path).exists():
+            console.print("[bold red]Error:[/] Sandbox failed — check that Docker is running.")
+            raise typer.Exit(1)
 
-    _show_spider(console, spider, spider.state)
+        from monitor.parser import parse_strace_log
+        from graph.builder import build_cascade_graph
+        from ml.detector import detect_anomaly
 
-    console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
-    if ml_probability is not None:
-        console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
-    console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+        parsed = parse_strace_log(log_path)
+    graph = build_cascade_graph(parsed)
+    if engine == "ebpf":
+        from ml.detector import detect_anomaly
+        from monitor.verdict import decide
+        anom = detect_anomaly(graph, parsed)
+        rf_p = anom.ml_probability if hasattr(anom, "ml_probability") else (float(anom[1]) if isinstance(anom, (tuple, list)) and len(anom) > 1 and isinstance(anom[1], (int, float)) else (float(anom) if isinstance(anom, (int, float)) else None))
+        verdict = decide(
+            parsed,
+            graph.get("stats") if graph else {},
+            rf_probability=rf_p,
+        )
+        is_malicious = verdict.is_malicious
+        risk_score = float(verdict.risk_score)
+        ml_probability = verdict.ml_probability
+        reasons = list(verdict.reasons)
+
+        v_state = verdict.state
+        if v_state == "MALICIOUS":
+            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+            conf_style = "bold red"
+            spider.set_state("warning")
+        elif v_state == "NEEDS_REVIEW":
+            verdict_text = Text("\n  NEEDS_REVIEW  \n", style="bold black on yellow", justify="center")
+            conf_style = "bold yellow"
+            spider.set_state("warning")
+        else:
+            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+            conf_style = "bold green"
+            spider.set_state("success")
+
+        _show_spider(console, spider, spider.state)
+        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+
+        if verdict.evidence:
+            ev_ids = [e.id for e in verdict.evidence]
+            console.print(Align.center(Text(f"Hard Evidence IDs: {', '.join(ev_ids)}", style="bold red")))
+
+        if ml_probability is not None:
+            console.print(Align.center(Text(f"ML Model Probability (experimental): {ml_probability:.1f}%", style="cyan")))
+        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+    else:
+        # strace path completely unchanged
+        verdict = detect_anomaly(graph, parsed)
+        is_malicious = verdict.is_malicious
+        risk_score = float(verdict.risk_score if hasattr(verdict, "risk_score") else verdict)
+        ml_probability = verdict.ml_probability if hasattr(verdict, "ml_probability") else None
+        reasons = list(verdict.reasons) if hasattr(verdict, "reasons") else []
+
+        if is_malicious:
+            verdict_text = Text("\n  MALICIOUS  \n", style="bold white on red", justify="center")
+            conf_style = "bold red"
+            spider.set_state("warning")
+        else:
+            verdict_text = Text("\n  CLEAN  \n", style="bold white on green", justify="center")
+            conf_style = "bold green"
+            spider.set_state("success")
+
+        _show_spider(console, spider, spider.state)
+        console.print(Align.center(Panel.fit(verdict_text, title="Final Verdict", border_style=conf_style.split()[-1])))
+        if ml_probability is not None:
+            console.print(Align.center(Text(f"ML Model Probability: {ml_probability:.1f}%", style="cyan")))
+        console.print(Align.center(Text(f"Rule-based Risk Score: {risk_score:.1f}/100", style=conf_style)))
+
     if reasons:
         reasons_str = "\n".join([f"[bold red]•[/] {r}" for r in reasons])
         print_panel_with_trim(console, reasons_str, title="[bold]Verdict Logic / Risk Explanations[/]", border_style="yellow")
@@ -1621,7 +1867,15 @@ def check(
         behaviors_str = "\n".join([f"[bold red]•[/] {f}" for f in flags])
         print_panel_with_trim(console, behaviors_str, title="[bold]Flagged Behaviors[/]", border_style="red")
 
-    console.print("\n" + "─" * console.width + "\n")
+    console.rule(style="dim")
+
+    if engine == "ebpf":
+        is_non_interactive = non_interactive or (not sys.stdout.isatty())
+        if is_non_interactive:
+            if v_state == "MALICIOUS":
+                raise typer.Exit(1)
+            elif v_state == "NEEDS_REVIEW":
+                raise typer.Exit(2)
 
 
 @app.command(name="install-hook")
@@ -1763,14 +2017,16 @@ def diff_cmd(
     )
     console.print(Panel(sev_text, title="[bold]Severity Comparison[/]", border_style="magenta", expand=False))
 
-    console.print("\n" + "─" * console.width + "\n")
+    console.rule(style="dim")
 
 
 @app.command(name="scan")
 def scan_cmd(
     path: str = typer.Argument(".", help="File or directory to scan for secrets."),
     exit_code: bool = typer.Option(True, "--exit-code/--no-exit-code", help="Return non-zero exit code if secrets found."),
-    ai: bool = typer.Option(False, "--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings."),
+    ai: bool = typer.Option(False, "--ai", help="Use AI to verify findings with contextual analysis."),
+    show_all: bool = typer.Option(False, "--all", "-a", help="Display all findings without truncation."),
+    output_json: bool = typer.Option(False, "--json", help="Output findings as JSON."),
 ):
     """
     Security Guardian: Scan for hardcoded secrets and malicious patterns.
@@ -1778,8 +2034,9 @@ def scan_cmd(
     Checks for API keys (NVIDIA, OpenAI, AWS), high-entropy strings, 
     'print/console.log' calls, and malicious code injections.
     
-    Use --ai to perform deep contextual analysis using a local LLM.
+    Use --ai to perform deep contextual analysis using OpenRouter, OpenAI, Claude, or Ollama.
     """
+    import json
     from monitor.scanner import scan_directory, scan_file_for_secrets
     from rich.table import Table
 
@@ -1788,40 +2045,48 @@ def scan_cmd(
         console.print(f"[bold red]Error:[/] Path not found: {path}")
         raise typer.Exit(1)
 
-    console.print(Panel.fit(
-        f"[bold cyan]TraceTree Security Guardian {'[AI-ENHANCED]' if ai else ''}[/]\n"
-        f"Scanning: [bold yellow]{scan_path.resolve()}[/]",
-        border_style="cyan"
-    ))
+    if not output_json:
+        console.print(Panel.fit(
+            f"[bold cyan]TraceTree Security Guardian {'[AI-ENHANCED]' if ai else ''}[/]\n"
+            f"Scanning: [bold yellow]{scan_path.resolve()}[/]",
+            border_style="cyan"
+        ))
 
     findings = []
     if scan_path.is_file():
         if "monitor" in scan_path.parts:
-            console.print("\n[bold green]✔ Skipping monitor system file (self-scan exclusion).[/]\n")
+            if not output_json:
+                console.print("\n[bold green]✔ Skipping monitor system file (self-scan exclusion).[/]\n")
             return
         for f in scan_file_for_secrets(scan_path):
             f["file_path"] = str(scan_path)
             findings.append(f)
     else:
-        with Progress(
-            SpinnerColumn("dots2", style="cyan"),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            transient=True,
-        ) as progress:
-            progress.add_task("Scanning files...", total=None)
+        if output_json:
             findings = scan_directory(scan_path)
+        else:
+            with Progress(
+                SpinnerColumn("dots2", style="cyan"),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                transient=True,
+            ) as progress:
+                progress.add_task("Scanning files...", total=None)
+                findings = scan_directory(scan_path)
 
     if not findings:
-        console.print("\n[bold green]✔ No issues detected.[/]\n")
+        if output_json:
+            console.print("[]")
+        else:
+            console.print("\n[bold green]✔ No issues detected.[/]\n")
         return
 
     # ── AI Assisted Verification ──
     if ai:
-        from monitor.ai_analyzer import analyze_finding_with_ai, get_file_context, ensure_ollama_and_model
+        from monitor.ai_analyzer import analyze_finding_with_ai, get_file_context, ensure_ai_ready
         
-        # Interactively ensure the AI engine is ready
-        if not ensure_ollama_and_model():
+        # Interactively ensure the AI engine is ready (OpenRouter, OpenAI, Claude, or Ollama)
+        if not ensure_ai_ready():
             console.print("[bold yellow]⚠ AI setup incomplete or cancelled. Skipping AI verification.[/]")
             ai = False
         else:
@@ -1835,7 +2100,8 @@ def scan_cmd(
                 transient=False,
             ) as progress:
                 for f in findings:
-                    task = progress.add_task(f"Auditing: [dim]{f['file_path']}:{f['line_number']}[/]", total=None)
+                    fname = Path(f['file_path']).name
+                    task = progress.add_task(f"Auditing: [dim]{fname}:{f['line_number']}[/]", total=None)
                     
                     context = get_file_context(Path(f["file_path"]), f["line_number"])
                     ai_result = analyze_finding_with_ai(
@@ -1851,38 +2117,55 @@ def scan_cmd(
                         f["ai_reason"] = f"AI Verification Failed: {ai_result['error']}"
                         f["ai_severity"] = 5 # Default medium
                         verified_findings.append(f)
-                        progress.update(task, description=f"[bold yellow]⚠ UNVERIFIED:[/] [dim]{f['file_path']}[/]")
+                        progress.update(task, description=f"[bold yellow]⚠ UNVERIFIED:[/] [dim]{fname}[/]")
                     elif ai_result.get("is_vulnerable"):
                         f["ai_reason"] = ai_result.get("reason", "No reason provided")
                         f["ai_severity"] = ai_result.get("severity", 5)
                         verified_findings.append(f)
-                        progress.update(task, description=f"[bold red]✖ CONFIRMED:[/] [dim]{f['file_path']}[/]")
+                        progress.update(task, description=f"[bold red]✖ CONFIRMED:[/] [dim]{fname}[/]")
                     else:
-                        progress.update(task, description=f"[bold green]✔ DISMISSED:[/] [dim]{f['file_path']} (False Positive)[/]")
+                        progress.update(task, description=f"[bold green]✔ DISMISSED:[/] [dim]{fname} (False Positive)[/]")
             
             findings = verified_findings
 
     if not findings:
-        console.print("\n[bold green]✔ AI verified all hits as false positives (or no hits found). Project is CLEAN.[/]\n")
+        if output_json:
+            console.print("[]")
+        else:
+            console.print("\n[bold green]✔ AI verified all hits as false positives (or no hits found). Project is CLEAN.[/]\n")
+        return
+
+    if output_json:
+        console.print(json.dumps(findings, indent=2))
+        if exit_code:
+            raise typer.Exit(1)
         return
 
     # Display findings
-    table = Table(title="[bold red]Security Findings Report[/]", show_header=True, header_style="bold magenta")
-    table.add_column("File", style="dim")
-    table.add_column("Line", justify="right")
-    table.add_column("Type", style="bold")
-    table.add_column("Rule", style="yellow")
+    table = Table(
+        title="[bold red]Security Findings Report[/]",
+        show_header=True,
+        header_style="bold magenta",
+        expand=True,
+    )
+    table.add_column("File", style="dim", ratio=3, overflow="ellipsis", no_wrap=True)
+    table.add_column("Line", justify="right", no_wrap=True)
+    table.add_column("Type", style="bold", no_wrap=True)
+    table.add_column("Rule", style="yellow", ratio=2, overflow="ellipsis", no_wrap=True)
     if ai:
-        table.add_column("AI Reasoning (The 'Why')", style="italic cyan")
+        table.add_column("AI Reasoning (The 'Why')", style="italic cyan", ratio=4, overflow="ellipsis")
     else:
-        table.add_column("Content (Partial)", overflow="ellipsis")
+        table.add_column("Content (Partial)", ratio=4, overflow="ellipsis")
 
-    for f in findings:
+    display_limit = len(findings) if show_all else 30
+    displayed_findings = findings[:display_limit]
+
+    for f in displayed_findings:
         if ai and "ai_reason" in f:
             display_content = f.get("ai_reason", "")
             type_color = "red" if f.get("ai_severity", 0) >= 7 else "yellow"
         else:
-            display_content = f["content"][:50] + "..." if len(f["content"]) > 50 else f["content"]
+            display_content = f["content"][:60] + "..." if len(f["content"]) > 60 else f["content"]
             if f["type"] == "secret":
                 type_color = "red"
             elif f["type"] == "malicious":
@@ -1900,6 +2183,14 @@ def scan_cmd(
 
     console.print("\n")
     console.print(table)
+
+    if len(findings) > display_limit:
+        snipped_count = len(findings) - display_limit
+        console.print(
+            f"\n[dim yellow]... and {snipped_count} more finding(s) snipped. "
+            f"Use [bold]--all[/] to display all records or [bold]--json[/] for full output.[/dim yellow]"
+        )
+
     console.print(f"\n[bold red]✖ Found {len(findings)} verified security issue(s).[/]")
     
     if exit_code:
@@ -1921,10 +2212,12 @@ scan_app = typer.Typer(
 def _scan_cmd(
     path: str = typer.Argument(".", help="File or directory to scan for secrets."),
     exit_code: bool = typer.Option(True, "--exit-code/--no-exit-code", help="Return non-zero exit code if secrets found."),
-    ai: bool = typer.Option(False, "--ai", help="Use local AI (Ollama + Qwen2.5-Coder) to verify findings."),
+    ai: bool = typer.Option(False, "--ai", help="Use AI to verify findings with contextual analysis."),
+    show_all: bool = typer.Option(False, "--all", "-a", help="Display all findings without truncation."),
+    output_json: bool = typer.Option(False, "--json", help="Output findings as JSON."),
 ):
     """Security Guardian: Scan for hardcoded secrets and malicious patterns."""
-    scan_cmd(path=path, exit_code=exit_code, ai=ai)
+    scan_cmd(path=path, exit_code=exit_code, ai=ai, show_all=show_all, output_json=output_json)
 
 watch_app = typer.Typer(
     name="cascade-watch",

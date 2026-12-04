@@ -17,12 +17,11 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Dict
 from rich.console import Console
-import docker
-
 console = Console()
 
 try:
-except ImportError:
+    import docker
+except Exception:
     docker = None
 
 # Syscalls we care about for MCP analysis

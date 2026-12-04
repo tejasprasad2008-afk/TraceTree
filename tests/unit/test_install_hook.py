@@ -23,6 +23,9 @@ def test_install_and_uninstall_hook(tmp_path, monkeypatch):
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+
+    # Mock git pre-commit hook installer so the test is hermetic and does not touch real repo .git/hooks
+    monkeypatch.setattr("hooks.install_hook.install_pre_commit_hook", lambda: True)
     
     # Test installation aborted when yes is False (simulating non-interactive/default abort or EOF)
     monkeypatch.setattr("builtins.input", lambda prompt: "no")

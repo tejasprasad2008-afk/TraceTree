@@ -10,7 +10,10 @@ import json
 import time
 import subprocess
 from typing import Dict, Any, List, Optional, Tuple
-import requests
+try:
+    import requests
+except Exception:
+    requests = None
 
 
 class MCPClient:

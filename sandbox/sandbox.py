@@ -1,10 +1,15 @@
 import os
+import sys
+import json
+import re
+import threading
 import time
 import tarfile
 import tempfile
 import logging
 import shutil
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 from rich.console import Console
 import subprocess
 
@@ -15,6 +20,133 @@ try:
     import docker
 except ImportError:
     docker = None
+
+from monitor.ebpf_engine import (
+    BoundedStderrBuffer,
+    EbpfEngine,
+    EbpfLoaderError,
+    EbpfUnavailable,
+    check_ebpf_availability,
+)
+
+
+def check_ebpf_prerequisites(loader_path: str = "tracetree-loader") -> None:
+    """Validate all prerequisites for eBPF engine: Linux, root, BTF, loader."""
+    if sys.platform != "linux":
+        raise EbpfUnavailable(
+            f"eBPF engine is only supported on Linux (running on {sys.platform}). "
+            "Suggest using --engine=strace."
+        )
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise EbpfUnavailable(
+            f"eBPF engine requires root privileges (current UID: {os.geteuid()}). "
+            "Suggest using --engine=strace."
+        )
+    if not os.path.exists("/sys/kernel/btf/vmlinux"):
+        raise EbpfUnavailable(
+            "Kernel BTF (/sys/kernel/btf/vmlinux) is unavailable on this host. "
+            "Suggest using --engine=strace."
+        )
+    check_ebpf_availability(loader_path=loader_path, enforce_platform=True)
+
+
+def _is_cgroup2_filesystem(cgroup_mount: Path = Path("/sys/fs/cgroup")) -> bool:
+    """Verify that /sys/fs/cgroup is mounted as cgroup2."""
+    mounts = Path("/proc/mounts")
+    if mounts.exists():
+        try:
+            for line in mounts.read_text().splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 3 and parts[1] == str(cgroup_mount) and parts[2] == "cgroup2":
+                    return True
+        except Exception:
+            pass
+    try:
+        st = os.statvfs(str(cgroup_mount))
+        if getattr(st, "f_type", 0) == 0x63677270:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def find_container_cgroup_id(container, client=None) -> int:
+    """
+    Locate the container's cgroup v2 directory on the host and return its inode number (cgroup id).
+
+    On cgroup v2, computes the inode number of the container's cgroup directory,
+    taken from the 0:: line of /proc/<PID>/cgroup (PID from Docker State.Pid)
+    joined to /sys/fs/cgroup. Fails with a clear error if /sys/fs/cgroup is not cgroup2fs.
+    """
+    cgroup_mount = Path("/sys/fs/cgroup")
+    if not _is_cgroup2_filesystem(cgroup_mount):
+        raise RuntimeError(
+            f"{cgroup_mount} is not cgroup2fs (unified cgroup v2 hierarchy is required). "
+            "Suggest using --engine=strace."
+        )
+
+    container_id = getattr(container, "id", None)
+    if not container_id and hasattr(container, "attrs") and isinstance(container.attrs, dict):
+        container_id = container.attrs.get("Id")
+    cid_str = container_id[:12] if container_id else "unknown"
+
+    pid = None
+    if hasattr(container, "attrs") and isinstance(container.attrs, dict):
+        pid = container.attrs.get("State", {}).get("Pid")
+
+    if (not pid or pid <= 0) and hasattr(container, "reload"):
+        try:
+            container.reload()
+        except Exception:
+            pass
+        if hasattr(container, "attrs") and isinstance(container.attrs, dict):
+            pid = container.attrs.get("State", {}).get("Pid")
+
+    if not pid or pid <= 0:
+        raise RuntimeError(
+            f"Container {cid_str} has no valid host PID in State.Pid (container may not be running)"
+        )
+
+    proc_cgroup = Path(f"/proc/{pid}/cgroup")
+    if not proc_cgroup.exists():
+        raise RuntimeError(f"/proc/{pid}/cgroup does not exist for PID {pid}")
+
+    cgroup_rel_path = None
+    try:
+        for line in proc_cgroup.read_text().splitlines():
+            parts = line.strip().split("::", 1)
+            if len(parts) == 2 and parts[0] == "0":
+                cgroup_rel_path = parts[1].lstrip("/")
+                break
+    except Exception as exc:
+        raise RuntimeError(f"Failed to read /proc/{pid}/cgroup: {exc}") from exc
+
+    if cgroup_rel_path is None:
+        raise RuntimeError(
+            f"No cgroup v2 ('0::') entry found in /proc/{pid}/cgroup for container {cid_str}"
+        )
+
+    cgroup_dir = cgroup_mount / cgroup_rel_path
+    if not cgroup_dir.is_dir():
+        raise RuntimeError(
+            f"Container cgroup directory '{cgroup_dir}' does not exist on /sys/fs/cgroup"
+        )
+
+    stat_result = os.stat(cgroup_dir)
+    return stat_result.st_ino
+
+
+def _strip_strace_commands(script: str) -> str:
+    """Remove in-container strace command invocations so payloads run directly under eBPF."""
+    patterns = [
+        r"strace\s+-[^\s]+\s+-[^\s]+\s+-e\s+trace=[^\s]+\s+-[^\s]+\s+-s\s+\d+\s+-o\s+[^\s]+\s+",
+        r"strace\s+-[^\s]+\s+-e\s+trace=[^\s]+\s+-[^\s]+\s+-s\s+\d+\s+-o\s+[^\s]+\s+",
+        r"strace\s+-[^\s]+\s+-o\s+[^\s]+\s+",
+    ]
+    cleaned = script
+    for pat in patterns:
+        cleaned = re.sub(pat, "", cleaned)
+    return cleaned
 
 
 def _extract_tar_safely(tar: tarfile.TarFile, destination: Path) -> None:
@@ -344,9 +476,17 @@ echo "[zip] Analysis complete" >&2
 # --------------------------------------------------------------------------- #
 
 
-def run_sandbox(target: str, target_type: str = "pip", workspace_root: str = None, env: dict = None, controlled_network: bool = False) -> str:
+def run_sandbox(
+    target: str,
+    target_type: str = "pip",
+    workspace_root: str = None,
+    env: dict = None,
+    controlled_network: bool = False,
+    engine: str = "strace",
+    loader_path: str = "tracetree-loader",
+) -> Union[str, Tuple[str, dict]]:
     """
-    Execute a target package or script inside the isolated strace sandbox.
+    Execute a target package or script inside the isolated sandbox.
 
     Supported target types:
       - pip: Downloads and installs a python package
@@ -358,13 +498,25 @@ def run_sandbox(target: str, target_type: str = "pip", workspace_root: str = Non
       - env: Optional dict of environment variables to inject into the container.
             Example: {"AWS_ACCESS_KEY_ID": "fake", "SECRET_KEY": "test"}
       - controlled_network: If True, skips disconnecting eth0 within the container.
+      - engine: 'strace' (default) or 'ebpf'.
+      - loader_path: Path or name of eBPF loader binary when engine='ebpf'.
 
     Returns:
-        Path to the strace log file, or empty string on failure.
+        For strace: Path to the strace log file, or empty string on failure.
+        For ebpf: Tuple of (Path to json log file, parsed_data dict).
     """
+    if engine not in ("strace", "ebpf"):
+        raise ValueError(f"Invalid engine '{engine}'. Must be 'strace' or 'ebpf'.")
+
+    if engine == "ebpf":
+        check_ebpf_prerequisites(loader_path=loader_path)
+
     mode = os.environ.get("TRACETREE_SANDBOX_MODE", "docker")
 
     if mode == "direct":
+        if engine == "ebpf":
+            console.print("[bold red]Error:[/] Direct execution mode does not support eBPF engine (requires container).")
+            return ""
         # ⚠ WARNING: NO SANDBOX ISOLATION ⚠
         # Direct mode installs and executes the target package on the HOST machine
         # with full network access. There is NO container, NO network drop, and NO
@@ -474,7 +626,13 @@ echo "root:$6$honeypot$zXy...:19000:0:99999:7:::" > /tmp/fake_shadow
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
-pip download "$TARGET" --dest /tmp/pkg > /dev/null 2>&1
+mkdir -p /tmp/pkg /tmp/pkg_extracted
+pip download "$TARGET" --dest /tmp/pkg > /dev/null 2>&1 || true
+for f in /tmp/pkg/*; do
+    if [ -f "$f" ]; then
+        python3 -m zipfile -e "$f" /tmp/pkg_extracted 2>/dev/null || tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
+    fi
+done
 ip link set eth0 down
 
 # Capture pre-install resources
@@ -501,6 +659,13 @@ echo '{"peak_memory_kb": '"$MEM_USED"', "disk_used_kb": '"$DISK_USED"', "file_co
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
+mkdir -p /tmp/pkg /tmp/pkg_extracted
+npm pack "$TARGET" --pack-destination /tmp/pkg > /dev/null 2>&1 || true
+for f in /tmp/pkg/*.tgz; do
+    if [ -f "$f" ]; then
+        tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
+    fi
+done
 npm install "$TARGET" --global --dry-run > /dev/null 2>&1
 ip link set eth0 down
 
@@ -568,6 +733,10 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         return ""
 
     container = None
+    gate_dir = None
+    ebpf_eng = None
+    stream_thread = None
+    parsed_ebpf_data = None
     try:
         # Load seccomp profile if it exists
         security_opt = []
@@ -584,6 +753,22 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         if controlled_network:
             sandbox_script = sandbox_script.replace("ip link set eth0 down", "echo 'Controlled network: keeping eth0 up'")
             sandbox_script = sandbox_script.replace("ip link set eth0 down 2>/dev/null || true", "echo 'Controlled network: keeping eth0 up'")
+
+        timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
+
+        if engine == "ebpf":
+            gate_dir = tempfile.mkdtemp(prefix="tracetree_gate_")
+            volumes[gate_dir] = {"bind": "/tracetree_gate", "mode": "ro"}
+            # Strip in-container strace command invocations so workload executes directly
+            sandbox_script = _strip_strace_commands(sandbox_script)
+            # Prepend start gate wait so container halts until host attaches eBPF loader
+            gate_wait = (
+                "\n# eBPF start gate: hold workload execution until host loader is attached\n"
+                "while [ ! -f /tracetree_gate/start ]; do\n"
+                "    sleep 0.02\n"
+                "done\n"
+            )
+            sandbox_script = gate_wait + sandbox_script
 
         try:
             container = client.containers.run(
@@ -604,7 +789,85 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             console.print(f"\n[bold red]Execution Error:[/] {e}")
             return ""
 
-        timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
+        if engine == "ebpf":
+            # 1. Resolve container's cgroup v2 id
+            # docker-py client.containers.run(..., detach=True) returns a Container
+            # whose attrs may be from container creation (State.Pid == 0).
+            # Wait briefly for docker daemon to start the container process.
+            for _ in range(50):
+                try:
+                    container.reload()
+                except Exception:
+                    pass
+                c_pid = container.attrs.get("State", {}).get("Pid", 0) if hasattr(container, "attrs") and isinstance(container.attrs, dict) else 0
+                c_status = getattr(container, "status", None) or (
+                    container.attrs.get("State", {}).get("Status") if hasattr(container, "attrs") and isinstance(container.attrs, dict) else None
+                )
+                if (c_pid and c_pid > 0) or c_status == "exited":
+                    break
+                time.sleep(0.02)
+
+            try:
+                cgroup_id = find_container_cgroup_id(container, client)
+            except RuntimeError as err:
+                try:
+                    container.reload()
+                except Exception:
+                    pass
+                if (
+                    getattr(container, "status", None) == "exited"
+                    or container.attrs.get("State", {}).get("Status") == "exited"
+                    or container.attrs.get("State", {}).get("ExitCode", 0) != 0
+                ):
+                    exit_code = container.attrs.get("State", {}).get("ExitCode", -1)
+                    console.print(
+                        f"\n[bold red]Container Exit Error:[/] Container exited before cgroup v2 directory could be resolved (exit code {exit_code})."
+                    )
+                    log_dir = Path.cwd() / "logs"
+                    log_dir.mkdir(exist_ok=True)
+                    log_file_name = Path(target).name
+                    ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
+                    error_data = {
+                        "events": [],
+                        "flags": [],
+                        "stats": {
+                            "events_decoded": 0,
+                            "errors": [
+                                f"Container exited before cgroup v2 directory could be resolved (exit code {exit_code})."
+                            ],
+                            "container_exit_code": exit_code,
+                        },
+                    }
+                    with open(ebpf_log_path, "w", encoding="utf-8") as f:
+                        json.dump(error_data, f, indent=2, default=str)
+                    return str(ebpf_log_path), error_data
+                raise err
+
+            # 2. Start eBPF loader attached to this cgroup BEFORE workload executes
+            ebpf_eng = EbpfEngine(
+                cgroup_id=cgroup_id,
+                loader_path=loader_path,
+                timeout=timeout,
+                check_platform=False,
+                framed=True,
+            )
+            ebpf_eng.start()
+            # 3. Release start gate inside container
+            (Path(gate_dir) / "start").touch()
+
+            # 4. Stream events from loader in background thread
+            def _stream_worker():
+                try:
+                    ebpf_eng.read_stream(timeout=timeout)
+                except Exception as exc:
+                    log.debug(f"eBPF stream ingestion stopped: {exc}")
+
+            stream_thread = threading.Thread(
+                target=_stream_worker,
+                daemon=True,
+            )
+            stream_thread.start()
+
         start_time = time.time()
         while True:
             container.reload()
@@ -615,6 +878,13 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                 console.print(f"\n[bold red]Timeout Error:[/] Sandbox execution exceeded {timeout}s limit.")
                 break
             time.sleep(1)
+
+        # Stop eBPF loader and collect parsed data
+        if ebpf_eng is not None:
+            ebpf_eng.stop()
+            if stream_thread is not None:
+                stream_thread.join(timeout=3.0)
+            parsed_ebpf_data = ebpf_eng.get_parsed_data()
 
         # Check container exit code for errors
         container.reload()
@@ -628,70 +898,76 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             except Exception:
                 pass
 
+        log_dir = Path.cwd() / "logs"
+        log_dir.mkdir(exist_ok=True)
+        log_file_name = Path(target).name
+        log_file_path = log_dir / f"{log_file_name}_{target_type}_strace.log"
+        ebpf_log_path = log_dir / f"{log_file_name}_{target_type}_ebpf.json"
+        active_log_path = ebpf_log_path if engine == "ebpf" else log_file_path
+
+        # Pull extracted files to quarantine BEFORE strace log lookup and container teardown
+        # so StaticDisassemblyAnalyzer and YARA can still inspect downloaded packages even if strace failed.
+        if target_type in ("zip-malware", "pip", "npm", "mcp"):
+            try:
+                quarantine_base = Path.cwd() / ".tracetree" / "quarantine"
+                quarantine_dir = quarantine_base / active_log_path.stem
+                if quarantine_dir.exists():
+                    shutil.rmtree(quarantine_dir, ignore_errors=True)
+                quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                quarantine_base.chmod(0o700)  # restrict base dir: owner-only
+
+                target_extract_path = "/tmp/malware_extracted" if target_type == "zip-malware" else "/tmp/pkg_extracted"
+                q_stream, _ = container.get_archive(target_extract_path)
+                with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as tmp_tar:
+                    for chunk in q_stream:
+                        tmp_tar.write(chunk)
+                    tmp_tar.seek(0)
+                    with tarfile.open(fileobj=tmp_tar, mode="r:*") as qtar:
+                        _extract_tar_safely(qtar, quarantine_dir)
+
+                # Write sidecar so perform_analysis() knows where to find the files
+                sidecar = active_log_path.with_suffix(".qdir")
+                sidecar.write_text(str(quarantine_dir), encoding="utf-8")
+                console.print(f"[dim]Retained extracted files at {quarantine_dir} for static analysis[/]")
+            except Exception as _qe:
+                log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
+
+        if engine == "ebpf":
+            with open(ebpf_log_path, "w", encoding="utf-8") as f:
+                json.dump(parsed_ebpf_data or {}, f, indent=2, default=str)
+            return str(ebpf_log_path), (parsed_ebpf_data or {})
+
         try:
             stream, _stat = container.get_archive(log_file_in_container)
-            temp_tar = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-            with open(temp_tar.name, "wb") as f:
+            with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as temp_tar:
                 for chunk in stream:
-                    f.write(chunk)
-
-            log_dir = Path.cwd() / "logs"
-            log_dir.mkdir(exist_ok=True)
-            log_file_name = Path(target).name
-            log_file_path = log_dir / f"{log_file_name}_{target_type}_strace.log"
-
-            with tarfile.open(temp_tar.name) as tar:
-                member = tar.getmembers()[0]
-                extracted_f = tar.extractfile(member)
-                if extracted_f:
-                    raw_data = extracted_f.read()
-                    # For EXE: filter out wine initialization noise from strace log
-                    if target_type == "exe":
-                        raw_data = _filter_wine_noise(raw_data)
-                    with open(log_file_path, "wb") as out_f:
-                        out_f.write(raw_data)
-
-            os.remove(temp_tar.name)
-
-            # For binary target types, pull extracted files to quarantine BEFORE
-            # container teardown so StaticDisassemblyAnalyzer can reach them.
-            # Only zip-malware supported now; dmg/exe can be added later.
-            if target_type == "zip-malware":
-                try:
-                    quarantine_base = Path.cwd() / ".tracetree" / "quarantine"
-                    quarantine_dir = quarantine_base / log_file_path.stem
-                    quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    quarantine_base.chmod(0o700)  # restrict base dir: owner-only
-                    q_stream, _ = container.get_archive("/tmp/malware_extracted")
-                    q_tar_tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-                    with open(q_tar_tmp.name, "wb") as qf:
-                        for chunk in q_stream:
-                            qf.write(chunk)
-                    with tarfile.open(q_tar_tmp.name) as qtar:
-                        _extract_tar_safely(qtar, quarantine_dir)
-                    os.remove(q_tar_tmp.name)
-                    # Write sidecar so perform_analysis() knows where to find the files
-                    sidecar = log_file_path.with_suffix(".qdir")
-                    sidecar.write_text(str(quarantine_dir), encoding="utf-8")
-                    console.print(f"[dim]Retained extracted binary at {quarantine_dir} for static analysis[/]")
-                except Exception as _qe:
-                    log.warning("Quarantine extraction failed (non-fatal): %s", _qe)
+                    temp_tar.write(chunk)
+                temp_tar.seek(0)
+                with tarfile.open(fileobj=temp_tar, mode="r:*") as tar:
+                    member = tar.getmembers()[0]
+                    extracted_f = tar.extractfile(member)
+                    if extracted_f:
+                        raw_data = extracted_f.read()
+                        # For EXE: filter out wine initialization noise from strace log
+                        if target_type == "exe":
+                            raw_data = _filter_wine_noise(raw_data)
+                        with open(log_file_path, "wb") as out_f:
+                            out_f.write(raw_data)
 
             # Also try to retrieve resource monitoring data
             resource_data = {}
             try:
                 res_stream, _ = container.get_archive("/tmp/resources.json")
-                res_tar = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-                with open(res_tar.name, "wb") as f:
+                with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as res_tar:
                     for chunk in res_stream:
-                        f.write(chunk)
-                with tarfile.open(res_tar.name) as tar:
-                    member = tar.getmembers()[0]
-                    extracted_f = tar.extractfile(member)
-                    if extracted_f:
-                        import json as _json
-                        resource_data = _json.loads(extracted_f.read().decode("utf-8"))
-                os.remove(res_tar.name)
+                        res_tar.write(chunk)
+                    res_tar.seek(0)
+                    with tarfile.open(fileobj=res_tar, mode="r:*") as tar:
+                        member = tar.getmembers()[0]
+                        extracted_f = tar.extractfile(member)
+                        if extracted_f:
+                            import json as _json
+                            resource_data = _json.loads(extracted_f.read().decode("utf-8"))
             except Exception:
                 pass  # Resource data is optional
 
@@ -742,6 +1018,13 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             console.print(f"\n[yellow]Warning:[/] No strace log was written for {target}.")
             return ""
     finally:
+        if ebpf_eng is not None:
+            try:
+                ebpf_eng.stop()
+            except Exception:
+                pass
+        if gate_dir and Path(gate_dir).exists():
+            shutil.rmtree(gate_dir, ignore_errors=True)
         if container:
             try:
                 container.remove(force=True)
