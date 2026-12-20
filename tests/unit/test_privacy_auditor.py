@@ -352,7 +352,7 @@ def test_ax_scraper_external_storage_detection(tmp_path, monkeypatch):
         classmethod(lambda cls: True),
     )
     fake_workspace = type(
-        "FakeWorkspace", (), {"runningApplications": lambda self: []}
+        "FakeWorkspace", (), {"runningApplications": lambda self: [], "fullPathForApplication_": lambda self, name: str(app_dir)}
     )()
     fake_ns_workspace = type(
         "FakeNSWorkspace",
