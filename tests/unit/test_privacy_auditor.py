@@ -337,7 +337,7 @@ def test_receipt_builder_inconclusive_verdict():
     assert receipt.steps_executed == 0
 
 
-def test_ax_scraper_external_storage_detection(tmp_path):
+def test_ax_scraper_external_storage_detection(tmp_path, monkeypatch):
     """Test that MacOSAccessibilityScraper detects real_app_path.txt pointing to missing volumes."""
     # Create mock AppPorts directory layout
     app_dir = tmp_path / "MockApp.app"
@@ -346,6 +346,11 @@ def test_ax_scraper_external_storage_detection(tmp_path):
     real_path_file = res_dir / "real_app_path.txt"
     real_path_file.write_text("/Volumes/NonExistentDrive/AppPorts/MockApp.app", encoding="utf-8")
 
+    monkeypatch.setattr(
+        MacOSAccessibilityScraper,
+        "is_native_supported",
+        classmethod(lambda cls: True),
+    )
     scraper = MacOSAccessibilityScraper(target_bundle_id=str(app_dir))
     pid = scraper.find_target_pid()
     assert pid is None
