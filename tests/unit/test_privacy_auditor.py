@@ -351,6 +351,17 @@ def test_ax_scraper_external_storage_detection(tmp_path, monkeypatch):
         "is_native_supported",
         classmethod(lambda cls: True),
     )
+    fake_workspace = type(
+        "FakeWorkspace", (), {"runningApplications": lambda self: []}
+    )()
+    fake_ns_workspace = type(
+        "FakeNSWorkspace",
+        (),
+        {"sharedWorkspace": staticmethod(lambda: fake_workspace)},
+    )
+    monkeypatch.setitem(
+        MacOSAccessibilityScraper.__init__.__globals__, "NSWorkspace", fake_ns_workspace
+    )
     scraper = MacOSAccessibilityScraper(target_bundle_id=str(app_dir))
     pid = scraper.find_target_pid()
     assert pid is None
