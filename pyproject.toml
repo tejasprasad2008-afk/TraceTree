@@ -24,6 +24,12 @@ dependencies = [
     "skops>=0.12.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "hypothesis",
+    "pytest",
+]
+
 [project.scripts]
 cascade-analyze = "cli:app"
 cascade-train = "cli:train_cli"

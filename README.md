@@ -8,6 +8,7 @@
   <a href="https://www.bestpractices.dev/projects/16985">
     <img src="https://www.bestpractices.dev/projects/16985/baseline" alt="OpenSSF Baseline" />
   </a>
+  <a href="https://github.com/tejasprasad2008-afk/TraceTree/actions/workflows/ci.yml"><img src="https://github.com/tejasprasad2008-afk/TraceTree/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 **TraceTree** (cascade-analyzer) is an autonomous security organism designed for the agentic era. It moves beyond simple scanning into a robust, hardened, and scalable detection ecosystem. Like its mascot, the spider, TraceTree weaves a comprehensive web of protection around your development workflow using its eight specialized "legs."
