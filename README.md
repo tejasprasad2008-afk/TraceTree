@@ -487,6 +487,14 @@ cascade-analyze mcp --npm some-package --output json
 
 Pull requests are welcome. Please keep new features decoupled from existing modules.
 
+### Contributors
+
+Thanks to everyone who has contributed to TraceTree:
+
+- [@dantebo3010](https://github.com/dantebo3010) — GitHub Actions CI workflow for unit tests (#102)
+- [@oijiqsoji](https://github.com/oijiqsoji) — Native MCP server JSON-RPC unit tests (#103)
+- [@caioribeiroclw-pixel](https://github.com/caioribeiroclw-pixel) — Behavior receipt export specification (#49)
+
 ## License
 
 TraceTree is licensed under the [Business Source License 1.1](LICENSE) (BSL 1.1).
