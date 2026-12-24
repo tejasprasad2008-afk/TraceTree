@@ -242,15 +242,30 @@ class TestLegsAnalyzer:
 
     def test_raw_output_matches_direct(self, monkeypatch):
         fake, _ = _fake_llm({"verdict": "SUSPICIOUS", "confidence": 0.9, "reasoning": "outbound shell"})
-        monkeypatch.setattr(AIMeshOrchestrator, "_invoke_llm", fake)
+        prompts = []
+
+        def recording(self, prompt):
+            prompts.append(prompt)
+            return fake(self, prompt)
+
+        monkeypatch.setattr(AIMeshOrchestrator, "_invoke_llm", recording)
 
         inputs = self._inputs()
         finding = self._run(inputs)
+        wrapper_prompts = list(prompts)
+        prompts.clear()
 
         orch = AIMeshOrchestrator()
         assert finding.raw_output["syscall_summary"] == orch.simplify_syscall_log(LEGS_PARSED_EVENTS)
         assert finding.raw_output["fv_description"] == orch.describe_feature_vector(LEGS_FEATURE_VECTOR)
         assert finding.raw_output["triage"] == orch.triage_false_positive(LEGS_MATCHED_RULE, LEGS_METADATA)
+
+        # The fake answers by prompt kind, so also check that the inputs reached the prompts.
+        assert wrapper_prompts == prompts
+        syscall_prompt, feature_prompt, triage_prompt = wrapper_prompts
+        assert "10.0.0.5:4444" in syscall_prompt
+        assert "node_count" in feature_prompt
+        assert "reverse_shell" in triage_prompt and "example-pkg" in triage_prompt
 
     def test_suspicious_triage_is_malicious(self, monkeypatch):
         fake, calls = _fake_llm({"verdict": "SUSPICIOUS", "confidence": 0.9, "reasoning": "outbound shell"})
