@@ -7,10 +7,14 @@ a background sandbox analysis on detected packages.
 
 import json
 import logging
+import os
 import queue
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from sandbox.sandbox import run_sandbox
 from monitor.parser import parse_strace_log
@@ -37,9 +41,10 @@ class SessionWatcher:
 
     Attributes:
         repo_path: Local path to the repository or target directory.
-        repo_url: Optional remote Git URL (used when *repo_path* does not
-            exist yet — future ``git clone`` support).
-        timeout: Maximum seconds allowed per sandbox execution.
+        repo_url: Optional http(s) Git URL, cloned into *repo_path* when
+            that path does not exist yet.
+        timeout: Maximum seconds allowed for the clone and for each sandbox
+            execution.
 
     Usage::
 
@@ -66,10 +71,11 @@ class SessionWatcher:
         Args:
             repo_path: Local filesystem path to the repository or target
                 directory to analyse.
-            repo_url: Optional remote Git URL.  Reserved for future
-                ``git clone`` integration; currently logged for context.
-            timeout: Maximum number of seconds each sandbox run is allowed
-                to take.  Defaults to ``120``.
+            repo_url: Optional remote Git URL.  Cloned into *repo_path* when
+                that path does not exist.  Only ``http://`` and ``https://``
+                URLs are accepted.
+            timeout: Maximum number of seconds the clone and each sandbox run
+                are allowed to take.  Defaults to ``120``.
         """
         self.repo_path: Path = Path(repo_path)
         self.repo_url: Optional[str] = repo_url
@@ -246,8 +252,7 @@ class SessionWatcher:
 
             if not self.repo_path.exists() and self.repo_url is not None:
                 logger.info("Repo not found locally: %s", self.repo_path)
-                logger.info("Remote URL available: %s", self.repo_url)
-                # TODO: integrate ``git clone`` here when ready.
+                self._clone_repo()
 
             self._set_phase("sandboxing")
 
@@ -273,6 +278,41 @@ class SessionWatcher:
             self._set_phase("error")
             with self._lock:
                 self._state["error"] = str(exc)
+
+    def _clone_repo(self) -> None:
+        """
+        Clone *repo_url* into *repo_path*.
+
+        Raises:
+            ValueError: If the URL is not a plain http(s) URL.
+            RuntimeError: If git is missing, fails or runs out of time.
+        """
+        url = self.repo_url or ""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("Only http:// and https:// repository URLs can be cloned")
+
+        logger.info("Cloning into %s", self.repo_path)
+        try:
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--", url, str(self.repo_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                # Fail instead of waiting for a username nobody can type here.
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("git clone failed: git is not installed") from exc
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
+            raise RuntimeError(f"git clone failed: {detail}") from exc
+        except subprocess.TimeoutExpired as exc:
+            # A killed clone leaves a partial checkout, which the next run
+            # would take for a finished one.
+            shutil.rmtree(self.repo_path, ignore_errors=True)
+            raise RuntimeError(f"git clone timed out after {self.timeout}s") from exc
 
     def _analyze_target(self, package: str, target_type: str) -> None:
         """
