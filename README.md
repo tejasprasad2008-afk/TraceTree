@@ -95,6 +95,13 @@ Issues and PRs are welcome—check the [open issues](https://github.com/tejaspra
 <table>
   <tr>
     <td align="center">
+      <a href="https://github.com/blazze-dev">
+        <img src="https://github.com/blazze-dev.png?size=100" width="72" alt="blazze-dev" /><br />
+        <sub><b>blazze-dev</b></sub>
+      </a><br />
+      <sub>Remote Repo Clone (#105)</sub>
+    </td>
+    <td align="center">
       <a href="https://github.com/dantebo3010">
         <img src="https://github.com/dantebo3010.png?size=100" width="72" alt="dantebo3010" /><br />
         <sub><b>dantebo3010</b></sub>
