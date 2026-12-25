@@ -306,13 +306,21 @@ class SessionWatcher:
         except FileNotFoundError as exc:
             raise RuntimeError("git clone failed: git is not installed") from exc
         except subprocess.CalledProcessError as exc:
+            # A failed checkout can leave files that the next run would take
+            # for a finished clone.
+            shutil.rmtree(self.repo_path, ignore_errors=True)
             detail = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
-            raise RuntimeError(f"git clone failed: {detail}") from exc
-        except subprocess.TimeoutExpired as exc:
+            userinfo = parts.netloc.rpartition("@")[0]
+            if userinfo:
+                detail = detail.replace(userinfo, "***")
+            # "from None", because the original error holds the command, and the
+            # URL in it can carry a password that _run would log.
+            raise RuntimeError(f"git clone failed: {detail}") from None
+        except subprocess.TimeoutExpired:
             # A killed clone leaves a partial checkout, which the next run
             # would take for a finished one.
             shutil.rmtree(self.repo_path, ignore_errors=True)
-            raise RuntimeError(f"git clone timed out after {self.timeout}s") from exc
+            raise RuntimeError(f"git clone timed out after {self.timeout}s") from None
 
     def _analyze_target(self, package: str, target_type: str) -> None:
         """

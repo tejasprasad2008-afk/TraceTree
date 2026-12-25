@@ -104,3 +104,30 @@ def test_timed_out_clone_leaves_no_partial_checkout(tmp_path):
     assert status["phase"] == "error"
     assert "timed out after 5s" in status["error"]
     assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda command: subprocess.CalledProcessError(
+            128, command, stderr=f"fatal: unable to access '{command[-2]}'"
+        ),
+        lambda command: subprocess.TimeoutExpired(command, 5),
+    ],
+)
+def test_failed_clone_hides_the_password_and_leaves_no_checkout(tmp_path, caplog, error):
+    target = tmp_path / "project"
+
+    def failing_clone(command, **kwargs):
+        target.mkdir()
+        raise error(command)
+
+    url = "https://user:s3cret@github.com/example/project.git"
+    with patch("watcher.session.subprocess.run", side_effect=failing_clone):
+        status = run_to_end(SessionWatcher(str(target), repo_url=url, timeout=5))
+
+    assert status["phase"] == "error"
+    assert "s3cret" not in status["error"]
+    assert "SessionWatcher crashed" in caplog.text
+    assert "s3cret" not in caplog.text
+    assert not target.exists()
