@@ -5,12 +5,15 @@ Watches a repository directory (from a `git clone` or `cd` context) and runs
 a background sandbox analysis on detected packages.
 """
 
+import ipaddress
 import json
 import logging
 import os
 import queue
 import shutil
+import socket
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -73,7 +76,8 @@ class SessionWatcher:
                 directory to analyse.
             repo_url: Optional remote Git URL.  Cloned into *repo_path* when
                 that path does not exist.  Only ``http://`` and ``https://``
-                URLs are accepted.
+                URLs with a public address are accepted, and redirects are
+                not followed.
             timeout: Maximum number of seconds the clone and each sandbox run
                 are allowed to take.  Defaults to ``120``.
         """
@@ -284,31 +288,57 @@ class SessionWatcher:
         Clone *repo_url* into *repo_path*.
 
         Raises:
-            ValueError: If the URL is not a plain http(s) URL.
-            RuntimeError: If git is missing, fails or runs out of time.
+            ValueError: If the URL is not a plain http(s) URL or its host is
+                not public.
+            RuntimeError: If git is missing, fails or runs out of time, or if
+                *repo_path* appears while git is running.
         """
         url = self.repo_url or ""
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("Only http:// and https:// repository URLs can be cloned")
+        self._require_public_host(parts.hostname)
 
         logger.info("Cloning into %s", self.repo_path)
+        self.repo_path.parent.mkdir(parents=True, exist_ok=True)
+        # Clone into a folder of our own, so that the cleanup can never delete
+        # something another process put at repo_path in the meantime.
+        staging = Path(tempfile.mkdtemp(prefix=".tracetree-clone-", dir=self.repo_path.parent))
+        checkout = staging / "repo"
         try:
             subprocess.run(
-                ["git", "clone", "--depth", "1", "--", url, str(self.repo_path)],
+                [
+                    "git",
+                    # A redirect could lead to a host that was not checked.
+                    "-c",
+                    "http.followRedirects=false",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--",
+                    url,
+                    str(checkout),
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
-                # Fail instead of waiting for a username nobody can type here.
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                env={
+                    **os.environ,
+                    # Fail instead of waiting for a username nobody can type here.
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "GIT_ALLOW_PROTOCOL": "http:https",
+                },
             )
+            try:
+                checkout.rename(self.repo_path)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"git clone failed: could not move the clone to {self.repo_path}: {exc.strerror}"
+                ) from exc
         except FileNotFoundError as exc:
             raise RuntimeError("git clone failed: git is not installed") from exc
         except subprocess.CalledProcessError as exc:
-            # A failed checkout can leave files that the next run would take
-            # for a finished clone.
-            shutil.rmtree(self.repo_path, ignore_errors=True)
             detail = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
             userinfo = parts.netloc.rpartition("@")[0]
             if userinfo:
@@ -317,10 +347,28 @@ class SessionWatcher:
             # URL in it can carry a password that _run would log.
             raise RuntimeError(f"git clone failed: {detail}") from None
         except subprocess.TimeoutExpired:
-            # A killed clone leaves a partial checkout, which the next run
-            # would take for a finished one.
-            shutil.rmtree(self.repo_path, ignore_errors=True)
             raise RuntimeError(f"git clone timed out after {self.timeout}s") from None
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    @staticmethod
+    def _require_public_host(host: str) -> None:
+        """
+        Refuse a host with any local, private or otherwise non-public address.
+
+        Raises:
+            ValueError: If *host* does not resolve or an address is not public.
+        """
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Could not resolve the repository host {host}") from exc
+
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].partition("%")[0])
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError(f"The repository host {host} has a local or private address")
 
     def _analyze_target(self, package: str, target_type: str) -> None:
         """
