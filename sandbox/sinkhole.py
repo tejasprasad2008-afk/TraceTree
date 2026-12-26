@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SINKHOLE_IP = "127.0.0.1"
 MAX_DNS_PACKET = 4096
