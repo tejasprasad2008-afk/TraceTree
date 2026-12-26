@@ -488,12 +488,12 @@ def _inject_sinkhole_script(script: str) -> str:
     start_block = (
         f"{marker}\n"
         "# Start zero-egress local DNS/HTTP/TLS-SNI sinkhole outside strace\n"
-        "printf 'nameserver 127.0.0.1\\noptions timeout:1 attempts:1\\n' > /etc/resolv.conf\n"
         "rm -f /tmp/tt_sinkhole_ready /tmp/sinkhole_events.jsonl\n"
         "TT_SINKHOLE_LOG=/tmp/sinkhole_events.jsonl TT_SINKHOLE_READY=/tmp/tt_sinkhole_ready "
-        "python3 /tracetree_sinkhole.py >/dev/null 2>&1 &\n"
+        "python3 /tracetree_sinkhole.py >/tmp/tt_sinkhole.err 2>&1 &\n"
         "TT_SINKHOLE_PID=$!\n"
         "for _tt_i in $(seq 1 40); do [ -f /tmp/tt_sinkhole_ready ] && break; sleep 0.05; done\n"
+        "if [ -f /tmp/tt_sinkhole_ready ]; then printf 'nameserver 127.0.0.1\\noptions timeout:1 attempts:1\\n' > /etc/resolv.conf; fi\n"
     )
     updated = script.replace(marker, start_block, 1)
     updated += '\nif [ -n "${TT_SINKHOLE_PID:-}" ]; then kill "$TT_SINKHOLE_PID" 2>/dev/null || true; wait "$TT_SINKHOLE_PID" 2>/dev/null || true; fi\n'
@@ -1037,7 +1037,7 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                                         f"[bold yellow]Sinkhole captured offline network attempts:[/] "
                                         f"dns={sh_sum['dns_queries']} http={sh_sum['http_hits']} "
                                         f"tls={sh_sum['tls_hits']} bytes={sh_sum['bytes_received']} "
-                                        f"domains=[{dom_str}]"
+                                        f"domains=({dom_str})"
                                     )
                 except Exception:
                     pass  # Sinkhole telemetry is optional
