@@ -9,10 +9,14 @@ import cli
 
 
 def test_twig_help_lists_all_commands():
+    import re
+
     runner = CliRunner()
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
-    for cmd in (
+    # Extract exact command token names from the Commands table (first word after box border)
+    listed = set(re.findall(r"^\s*│\s+([a-z][a-z0-9-]*)\b", result.output, re.MULTILINE))
+    expected = {
         "analyze",
         "mcp",
         "watch",
@@ -27,8 +31,9 @@ def test_twig_help_lists_all_commands():
         "adaptive-npm",
         "install-hook",
         "uninstall-hook",
-    ):
-        assert cmd in result.output, f"missing command '{cmd}' in twig --help"
+    }
+    missing = expected - listed
+    assert not missing, f"missing command(s) {sorted(missing)} in twig --help (found {sorted(listed)})"
 
 
 @pytest.mark.parametrize(

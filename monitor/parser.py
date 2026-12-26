@@ -206,16 +206,43 @@ _LINE_RE = re.compile(
 # Matches the return value at the end:  ) = <result>
 # Also captures the trailing part after ") =" for return value extraction.
 _RET_RE = re.compile(r"\)\s*=\s*(-?\d+)\s*$")
-_RET_ANY_RE = re.compile(r"\)\s*=\s*(-?\d+)")
+_RET_SUFFIX_RE = re.compile(r"^\)\s*=\s*(-?\d+)")
+_FD_PATH_ANNOT_RE = re.compile(r"^\s*\d+<(/[^>]*)>")
 _OPENAT_FLAGS_RE = re.compile(r',\s*"[^"]+"\s*,\s*([A-Z0-9_|]+)')
 _EXECVE_ARGV_RE = re.compile(r',\s*\[([^\]]*)\]')
 _QUOTED_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
 def _extract_strace_retval(args_raw: str) -> Optional[int]:
-    """Extract numeric return value from strace args (supports -yy and errno suffixes)."""
-    match = _RET_ANY_RE.search(args_raw)
-    return int(match.group(1)) if match else None
+    """Extract numeric return value after the syscall's closing ')' outside quotes and fd annotations."""
+    in_quotes = False
+    escaped = False
+    angle_depth = 0
+    paren_depth = 0
+    for idx, ch in enumerate(args_raw):
+        if in_quotes:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            continue
+        if ch == '"':
+            in_quotes = True
+        elif ch == "<":
+            angle_depth += 1
+        elif ch == ">" and angle_depth > 0:
+            angle_depth -= 1
+        elif angle_depth == 0:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    match = _RET_SUFFIX_RE.match(args_raw[idx:])
+                    return int(match.group(1)) if match else None
+                paren_depth -= 1
+    return None
 
 
 def _extract_execve_argv(args_raw: str) -> str:
@@ -548,9 +575,15 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
         #  openat / read / write / unlink — file access
         # ------------------------------------------------------------------ #
         elif syscall in ("openat", "read", "write", "unlink", "unlinkat", "chmod"):
-            file_match = re.search(r',\s*"([^"]+)"', args_raw)
-            if file_match:
-                filepath = file_match.group(1)
+            if syscall in ("read", "write"):
+                # For read/write, arg 2 is a data buffer — NEVER a destination filename.
+                # Only extract absolute paths from strace -yy fd annotations (e.g. 3</etc/foo>).
+                fd_match = _FD_PATH_ANNOT_RE.match(args_raw)
+                filepath = fd_match.group(1) if fd_match else None
+            else:
+                file_match = re.search(r',\s*"([^"]+)"', args_raw)
+                filepath = file_match.group(1) if file_match else None
+            if filepath:
                 proc["files"].append(filepath)
 
                 is_pip_internal = any(s in filepath for s in BENIGN_PATH_SUBSTRINGS)

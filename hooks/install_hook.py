@@ -123,16 +123,18 @@ def install_hook(yes: bool = False) -> bool:
 
     shell_name, rc_path = result
 
-    # Check if already installed
-    if _already_installed(rc_path):
-        print(f"✅ TraceTree hook is already installed in {rc_path}")
-        install_pre_commit_hook()
-        return True
-
     # Determine install target directory
     target_dir = Path.home() / ".local" / "share" / "tracetree" / "hooks"
     target_dir.mkdir(parents=True, exist_ok=True)
     target_hook = target_dir / HOOK_FILE
+
+    # Check if already installed — refresh both shell hook and pre-commit hook in place
+    if _already_installed(rc_path):
+        shutil.copy2(str(hook_src), str(target_hook))
+        target_hook.chmod(0o755)
+        print(f"✅ TraceTree hook is already installed in {rc_path} (refreshed {target_hook})")
+        install_pre_commit_hook()
+        return True
 
     hook_line = f'source "$HOME/.local/share/tracetree/hooks/{HOOK_FILE}"'
     block_to_add = f"\n{MARKER_BEGIN}\n{hook_line}\n{MARKER_END}\n"

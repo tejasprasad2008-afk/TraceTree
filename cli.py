@@ -118,7 +118,7 @@ def show_welcome():
     tips.add("[bold blue]Analyze a DMG or EXE:[/]   twig analyze <file.dmg> --type dmg")
     tips.add("[bold yellow]Bulk scan files:[/]      twig analyze requirements.txt --type bulk")
     tips.add("[bold magenta]Watch a repo live:[/]    twig watch ./my-repo")
-    tips.add("[bold red]Quick check a file:[/]      twig check setup.py")
+    tips.add("[bold red]Quick scan a file:[/]      twig scan setup.py")
 
     console.print(Align.center(Panel(
         tips,
