@@ -72,6 +72,7 @@ def generate_sarif_report(
     is_malicious: bool = False,
     confidence: float = 0.0,
     output_path: Optional[str] = None,
+    sinkhole_summary: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Generate a SARIF 2.1.0 report from TraceTree analysis results.
@@ -101,6 +102,7 @@ def generate_sarif_report(
         ngram_data=ngram_data or {},
         is_malicious=is_malicious,
         confidence=confidence,
+        sinkhole_summary=sinkhole_summary,
     )
 
     sarif = {
@@ -136,6 +138,7 @@ def _build_sarif_run(
     ngram_data: Dict[str, Any],
     is_malicious: bool,
     confidence: float,
+    sinkhole_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a single SARIF run dict."""
     # Per-run rule index cache — reset for each report to ensure conformant indices
@@ -209,6 +212,35 @@ def _build_sarif_run(
                     "total_syscalls": ngram_data.get("total_syscalls", 0),
                 },
             })
+
+    # --- Zero-egress sinkhole offline network attempts ---
+    sh_data = sinkhole_summary or parsed_data.get("sinkhole")
+    if isinstance(sh_data, dict) and (
+        sh_data.get("dns_queries", 0) > 0
+        or sh_data.get("http_hits", 0) > 0
+        or sh_data.get("tls_hits", 0) > 0
+    ):
+        domains = sh_data.get("domains") or []
+        dom_text = ", ".join(str(d) for d in domains[:10]) or "none"
+        results.append({
+            "ruleId": "tracetree/sinkhole-network",
+            "ruleIndex": _rule_index("sinkhole", "offline-network", rule_index_cache),
+            "level": "warning",
+            "message": {
+                "text": (
+                    f"Offline sinkhole captured network attempts: "
+                    f"dns={sh_data.get('dns_queries', 0)}, http={sh_data.get('http_hits', 0)}, "
+                    f"tls={sh_data.get('tls_hits', 0)}, domains=[{dom_text}]"
+                ),
+            },
+            "properties": {
+                "dns_queries": sh_data.get("dns_queries", 0),
+                "http_hits": sh_data.get("http_hits", 0),
+                "tls_hits": sh_data.get("tls_hits", 0),
+                "bytes_received": sh_data.get("bytes_received", 0),
+                "domains": domains[:20],
+            },
+        })
 
     # --- Overall verdict result ---
     results.append({

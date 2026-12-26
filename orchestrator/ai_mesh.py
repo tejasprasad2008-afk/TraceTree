@@ -945,6 +945,30 @@ def build_behavior_receipt(
     if engine == "ebpf":
         artifacts_block["ebpf_log_sha256"] = strace_hash
 
+    observed_behavior: Dict[str, Any] = {
+        "process_count": process_count,
+        "file_write_count": file_write_count,
+        "external_connect_count": external_connect,
+        "sensitive_file_read_count": sensitive_read,
+        "matched_signatures": matched_sigs,
+        "matched_temporal_patterns": matched_temps,
+    }
+    if log_path:
+        lp = Path(log_path)
+        sh_path = lp.with_name(f"{lp.stem}_sinkhole.jsonl")
+        if sh_path.exists() and sh_path.stat().st_size > 0:
+            try:
+                from sandbox.sandbox import _summarize_sinkhole_events
+                sh_summary = _summarize_sinkhole_events(sh_path.read_bytes())
+                if (
+                    sh_summary["dns_queries"] > 0
+                    or sh_summary["http_hits"] > 0
+                    or sh_summary["tls_hits"] > 0
+                ):
+                    observed_behavior["sinkhole"] = sh_summary
+            except Exception:
+                pass
+
     receipt = {
         "schema": "tracetree.behavior_receipt.v1",
         "run_id": f"tracetree-{_uuid.uuid4()}",
@@ -962,14 +986,7 @@ def build_behavior_receipt(
             "image_digest": "mock:container-digest-not-resolved"  # placeholder — resolve real digest at build time
         },
         "artifacts": artifacts_block,
-        "observed_behavior": {
-            "process_count": process_count,
-            "file_write_count": file_write_count,
-            "external_connect_count": external_connect,
-            "sensitive_file_read_count": sensitive_read,
-            "matched_signatures": matched_sigs,
-            "matched_temporal_patterns": matched_temps
-        },
+        "observed_behavior": observed_behavior,
         "verdict": {
             "decision": decision,
             "confidence": round(risk_score / 100.0, 3),

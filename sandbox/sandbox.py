@@ -476,6 +476,70 @@ echo "[zip] Analysis complete" >&2
 # --------------------------------------------------------------------------- #
 
 
+def _inject_sinkhole_script(script: str) -> str:
+    """
+    Start the zero-egress in-container DNS/HTTP/TLS-SNI sinkhole right after
+    `ip link set eth0 down` (so download steps still use normal DNS first, and
+    the sinkhole PID is never attached to strace).
+    """
+    marker = "ip link set eth0 down"
+    if marker not in script:
+        return script
+    start_block = (
+        f"{marker}\n"
+        "# Start zero-egress local DNS/HTTP/TLS-SNI sinkhole outside strace\n"
+        "printf 'nameserver 127.0.0.1\\noptions timeout:1 attempts:1\\n' > /etc/resolv.conf\n"
+        "rm -f /tmp/tt_sinkhole_ready /tmp/sinkhole_events.jsonl\n"
+        "TT_SINKHOLE_LOG=/tmp/sinkhole_events.jsonl TT_SINKHOLE_READY=/tmp/tt_sinkhole_ready "
+        "python3 /tracetree_sinkhole.py >/dev/null 2>&1 &\n"
+        "TT_SINKHOLE_PID=$!\n"
+        "for _tt_i in $(seq 1 40); do [ -f /tmp/tt_sinkhole_ready ] && break; sleep 0.05; done\n"
+    )
+    updated = script.replace(marker, start_block, 1)
+    updated += '\nif [ -n "${TT_SINKHOLE_PID:-}" ]; then kill "$TT_SINKHOLE_PID" 2>/dev/null || true; wait "$TT_SINKHOLE_PID" 2>/dev/null || true; fi\n'
+    return updated
+
+
+def _summarize_sinkhole_events(raw_bytes: bytes) -> Dict[str, Any]:
+    """Summarize sinkhole JSONL bytes without exposing raw payload content."""
+    import json as _json
+    dns_queries = 0
+    http_hits = 0
+    tls_hits = 0
+    bytes_received = 0
+    domains = set()
+    for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = _json.loads(line)
+        except Exception:
+            continue
+        proto = evt.get("proto")
+        if proto == "dns":
+            dns_queries += 1
+            if evt.get("domain"):
+                domains.add(str(evt["domain"]).lower())
+        elif proto == "http":
+            http_hits += 1
+            bytes_received += int(evt.get("bytes_received", 0) or 0)
+            if evt.get("host"):
+                domains.add(str(evt["host"]).lower())
+        elif proto == "tls":
+            tls_hits += 1
+            bytes_received += int(evt.get("bytes_received", 0) or 0)
+            if evt.get("sni"):
+                domains.add(str(evt["sni"]).lower())
+    return {
+        "dns_queries": dns_queries,
+        "http_hits": http_hits,
+        "tls_hits": tls_hits,
+        "bytes_received": bytes_received,
+        "domains": sorted(domains)[:20],
+    }
+
+
 def run_sandbox(
     target: str,
     target_type: str = "pip",
@@ -754,6 +818,20 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             sandbox_script = sandbox_script.replace("ip link set eth0 down", "echo 'Controlled network: keeping eth0 up'")
             sandbox_script = sandbox_script.replace("ip link set eth0 down 2>/dev/null || true", "echo 'Controlled network: keeping eth0 up'")
 
+        # Enable zero-egress in-container sinkhole for offline strace pip/mcp/npm runs
+        use_sinkhole = (
+            engine == "strace"
+            and not controlled_network
+            and target_type in ("pip", "mcp", "npm")
+            and (Path(__file__).parent / "sinkhole.py").exists()
+        )
+        if use_sinkhole:
+            volumes[str((Path(__file__).parent / "sinkhole.py").resolve())] = {
+                "bind": "/tracetree_sinkhole.py",
+                "mode": "ro",
+            }
+            sandbox_script = _inject_sinkhole_script(sandbox_script)
+
         timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
 
         if engine == "ebpf":
@@ -970,6 +1048,33 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                             resource_data = _json.loads(extracted_f.read().decode("utf-8"))
             except Exception:
                 pass  # Resource data is optional
+
+            # Retrieve optional zero-egress sinkhole telemetry (saved as sidecar JSONL)
+            if use_sinkhole:
+                try:
+                    sh_stream, _ = container.get_archive("/tmp/sinkhole_events.jsonl")
+                    with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as sh_tar:
+                        for chunk in sh_stream:
+                            sh_tar.write(chunk)
+                        sh_tar.seek(0)
+                        with tarfile.open(fileobj=sh_tar, mode="r:*") as tar:
+                            member = tar.getmembers()[0]
+                            extracted_sh = tar.extractfile(member)
+                            if extracted_sh:
+                                sh_bytes = extracted_sh.read()
+                                if sh_bytes.strip():
+                                    sh_out = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
+                                    sh_out.write_bytes(sh_bytes)
+                                    sh_sum = _summarize_sinkhole_events(sh_bytes)
+                                    dom_str = ", ".join(sh_sum["domains"][:5]) or "-"
+                                    console.print(
+                                        f"[bold yellow]Sinkhole captured offline network attempts:[/] "
+                                        f"dns={sh_sum['dns_queries']} http={sh_sum['http_hits']} "
+                                        f"tls={sh_sum['tls_hits']} bytes={sh_sum['bytes_received']} "
+                                        f"domains=[{dom_str}]"
+                                    )
+                except Exception:
+                    pass  # Sinkhole telemetry is optional
 
             # Check if the log has real content
             log_size = log_file_path.stat().st_size

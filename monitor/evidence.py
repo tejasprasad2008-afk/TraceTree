@@ -163,6 +163,36 @@ def _is_write_intent(event: Dict[str, Any]) -> bool:
     return False
 
 
+def _is_write_only_create(event: Dict[str, Any]) -> bool:
+    """Return True only when open flags indicate O_WRONLY|O_CREAT (never O_RDONLY or O_RDWR)."""
+    details = event.get("details", {})
+    flags_val = details.get("flags")
+    if isinstance(flags_val, int):
+        return (flags_val & O_ACCMODE) == O_WRONLY and (flags_val & O_CREAT) != 0
+    if isinstance(flags_val, str):
+        return "O_WRONLY" in flags_val and "O_CREAT" in flags_val and "O_RDWR" not in flags_val
+    if isinstance(flags_val, list):
+        flag_set = set(flags_val)
+        return "O_WRONLY" in flag_set and "O_CREAT" in flag_set and "O_RDWR" not in flag_set
+    return False
+
+
+def _is_temp_non_system_credential_path(norm_path: str) -> bool:
+    """
+    True only for basename-matched credential names under /tmp/ (e.g. unpacked
+    package test fixtures), excluding system and home/cloud credential dirs.
+    """
+    if not norm_path.startswith("/tmp/"):
+        return False
+    if norm_path in CREDENTIAL_EXACT_PATHS:
+        return False
+    if any(norm_path.startswith(prefix) for prefix in CREDENTIAL_PATH_PREFIXES):
+        return False
+    if any(seg in norm_path for seg in ("/.ssh/", "/.aws/", "/.kube/", "/.azure/", "/.gcloud/", "/gcloud/")):
+        return False
+    return True
+
+
 def _get_target_path(event: Dict[str, Any]) -> str:
     """Extract clean target path from event."""
     target = event.get("target") or ""
@@ -323,6 +353,9 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
 
     # Track paths written during this execution: normalized_path -> list of sequence_ids
     written_paths: Dict[str, List[int]] = {}
+    # Track /tmp basename-matched credential files created by this run (O_WRONLY|O_CREAT)
+    # so unpacking a package's own tests/.env or example id_ecdsa does not false-positive.
+    created_temp_creds: Set[str] = set()
 
     for evt in events:
         seq_id = evt.get("sequence_id")
@@ -441,6 +474,12 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
             target_path = _get_target_path(evt)
             if _is_credential_path(target_path):
                 norm_cred = os.path.normpath(target_path)
+                if _is_temp_non_system_credential_path(norm_cred):
+                    if _is_write_only_create(evt):
+                        created_temp_creds.add(norm_cred)
+                        continue
+                    if norm_cred in created_temp_creds:
+                        continue
                 item_counter += 1
                 evidence_items.append(
                     EvidenceItem(
