@@ -501,43 +501,9 @@ def _inject_sinkhole_script(script: str) -> str:
 
 
 def _summarize_sinkhole_events(raw_bytes: bytes) -> Dict[str, Any]:
-    """Summarize sinkhole JSONL bytes without exposing raw payload content."""
-    import json as _json
-    dns_queries = 0
-    http_hits = 0
-    tls_hits = 0
-    bytes_received = 0
-    domains = set()
-    for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            evt = _json.loads(line)
-        except Exception:
-            continue
-        proto = evt.get("proto")
-        if proto == "dns":
-            dns_queries += 1
-            if evt.get("domain"):
-                domains.add(str(evt["domain"]).lower())
-        elif proto == "http":
-            http_hits += 1
-            bytes_received += int(evt.get("bytes_received", 0) or 0)
-            if evt.get("host"):
-                domains.add(str(evt["host"]).lower())
-        elif proto == "tls":
-            tls_hits += 1
-            bytes_received += int(evt.get("bytes_received", 0) or 0)
-            if evt.get("sni"):
-                domains.add(str(evt["sni"]).lower())
-    return {
-        "dns_queries": dns_queries,
-        "http_hits": http_hits,
-        "tls_hits": tls_hits,
-        "bytes_received": bytes_received,
-        "domains": sorted(domains)[:20],
-    }
+    """Delegate to sandbox.sinkhole.summarize_sinkhole_events (single source of truth)."""
+    from sandbox.sinkhole import summarize_sinkhole_events
+    return summarize_sinkhole_events(raw_bytes)
 
 
 def run_sandbox(

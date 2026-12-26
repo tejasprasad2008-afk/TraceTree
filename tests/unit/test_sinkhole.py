@@ -140,5 +140,13 @@ def test_behavior_receipt_and_sarif_include_sinkhole_summary(tmp_path):
         sinkhole_summary=sh,
     )
     sarif = json.loads(sarif_str)
-    rule_ids = [r["ruleId"] for r in sarif["runs"][0]["results"]]
+    run = sarif["runs"][0]
+    rules = run["tool"]["driver"]["rules"]
+    results = run["results"]
+    rule_ids = [r["ruleId"] for r in results]
     assert "tracetree/sinkhole-network" in rule_ids
+    # Every result's ruleIndex must point to the exact matching rule definition
+    for res in results:
+        idx = res["ruleIndex"]
+        assert 0 <= idx < len(rules), f"ruleIndex {idx} out of bounds for {len(rules)} rules"
+        assert rules[idx]["id"] == res["ruleId"]

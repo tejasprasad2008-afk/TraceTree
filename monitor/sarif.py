@@ -215,11 +215,12 @@ def _build_sarif_run(
 
     # --- Zero-egress sinkhole offline network attempts ---
     sh_data = sinkhole_summary or parsed_data.get("sinkhole")
-    if isinstance(sh_data, dict) and (
+    has_sinkhole = isinstance(sh_data, dict) and (
         sh_data.get("dns_queries", 0) > 0
         or sh_data.get("http_hits", 0) > 0
         or sh_data.get("tls_hits", 0) > 0
-    ):
+    )
+    if has_sinkhole:
         domains = sh_data.get("domains") or []
         dom_text = ", ".join(str(d) for d in domains[:10]) or "none"
         results.append({
@@ -242,10 +243,21 @@ def _build_sarif_run(
             },
         })
 
+    # --- Build rules list in exact order and align verdict ruleIndex ---
+    sarif_rules = _build_sarif_rules(
+        signature_matches,
+        temporal_patterns,
+        yara_matches,
+        ngram_data,
+        rule_index_cache,
+        has_sinkhole=has_sinkhole,
+    )
+    verdict_rule_idx = len(sarif_rules) - 1
+
     # --- Overall verdict result ---
     results.append({
         "ruleId": "tracetree/verdict",
-        "ruleIndex": 0,
+        "ruleIndex": verdict_rule_idx,
         "level": "error" if is_malicious else "none",
         "message": {
             "text": f"Final verdict: {'MALICIOUS' if is_malicious else 'CLEAN'} (confidence: {confidence:.1f}%)",
@@ -263,9 +275,7 @@ def _build_sarif_run(
                 "name": "TraceTree",
                 "version": "1.0.0",
                 "informationUri": "https://github.com/tracetree/tracetree",
-                "rules": _build_sarif_rules(
-                    signature_matches, temporal_patterns, yara_matches, ngram_data, rule_index_cache
-                ),
+                "rules": sarif_rules,
             },
         },
         "results": results,
@@ -302,6 +312,7 @@ def _build_sarif_rules(
     yara_matches: List[Dict[str, Any]],
     ngram_data: Dict[str, Any],
     rule_index_cache: Dict[str, int],
+    has_sinkhole: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Build the SARIF rules array.
@@ -387,6 +398,21 @@ def _build_sarif_rules(
                         "tags": ["n-gram-fingerprint"],
                     },
                 })
+
+    if has_sinkhole:
+        rules.append({
+            "id": "tracetree/sinkhole-network",
+            "name": "Offline Sinkhole Network Attempt",
+            "shortDescription": {
+                "text": "Target attempted DNS/HTTP/TLS connections while isolated in the zero-egress sandbox sinkhole.",
+            },
+            "defaultConfiguration": {
+                "level": "warning",
+            },
+            "properties": {
+                "tags": ["network", "sinkhole", "exfiltration"],
+            },
+        })
 
     # Verdict rule (always last — index = len(rules) after all others appended)
     rules.append({

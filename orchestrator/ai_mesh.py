@@ -954,20 +954,14 @@ def build_behavior_receipt(
         "matched_temporal_patterns": matched_temps,
     }
     if log_path:
-        lp = Path(log_path)
-        sh_path = lp.with_name(f"{lp.stem}_sinkhole.jsonl")
-        if sh_path.exists() and sh_path.stat().st_size > 0:
-            try:
-                from sandbox.sandbox import _summarize_sinkhole_events
-                sh_summary = _summarize_sinkhole_events(sh_path.read_bytes())
-                if (
-                    sh_summary["dns_queries"] > 0
-                    or sh_summary["http_hits"] > 0
-                    or sh_summary["tls_hits"] > 0
-                ):
-                    observed_behavior["sinkhole"] = sh_summary
-            except Exception:
-                pass
+        try:
+            from sandbox.sinkhole import load_sinkhole_summary
+            sh_summary = load_sinkhole_summary(log_path)
+            if sh_summary:
+                observed_behavior["sinkhole"] = sh_summary
+        except Exception as _sh_err:
+            import logging as _logging
+            _logging.getLogger(__name__).warning("Failed to load sinkhole summary: %s", _sh_err)
 
     receipt = {
         "schema": "tracetree.behavior_receipt.v1",

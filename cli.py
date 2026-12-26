@@ -976,6 +976,14 @@ def analyze(
             console.print(Align.center(Text(" | ".join(extras), style="dim yellow")))
 
         # ── SARIF Report Export ──
+        sinkhole_summary = None
+        if log_path:
+            try:
+                from sandbox.sinkhole import load_sinkhole_summary
+                sinkhole_summary = load_sinkhole_summary(log_path)
+            except Exception as _sh_err:
+                console.print(f"[bold yellow]⚠ Sinkhole summary load failed: {_sh_err}[/]")
+
         if sarif:
             from monitor.sarif import generate_sarif_report
             sarif_path = sarif if len(targets_to_analyze) == 1 else f"{sarif}_{current_target}.json"
@@ -991,6 +999,7 @@ def analyze(
                     is_malicious=is_malicious,
                     confidence=risk_score,
                     output_path=sarif_path,
+                    sinkhole_summary=sinkhole_summary,
                 )
                 console.print(f"[bold green]✔[/] [dim]SARIF report written to {sarif_path}[/]")
             except Exception as e:
@@ -1029,6 +1038,10 @@ def analyze(
                 save_json(session_path, "yara_findings.json", yara_matches)
 
             copy_file(session_path, log_path, "runtime.log")
+            if log_path:
+                _sh_sidecar = Path(log_path).with_name(f"{Path(log_path).stem}_sinkhole.jsonl")
+                if _sh_sidecar.exists():
+                    copy_file(session_path, str(_sh_sidecar), "sinkhole_events.jsonl")
 
             _metadata = {
                 "target": current_target,
