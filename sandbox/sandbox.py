@@ -689,21 +689,23 @@ echo '{"peak_memory_kb": '"$MEM_USED"', "disk_used_kb": '"$DISK_USED"', "file_co
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
-mkdir -p /tmp/pkg /tmp/pkg_extracted
+mkdir -p /tmp/pkg /tmp/pkg_extracted /tmp/npm_cache /tmp/npm_stage
 npm pack "$TARGET" --pack-destination /tmp/pkg > /dev/null 2>&1 || true
 for f in /tmp/pkg/*.tgz; do
     if [ -f "$f" ]; then
         tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
     fi
 done
-npm install "$TARGET" --global --dry-run > /dev/null 2>&1
+# Prefetch $TARGET + transitive deps into local cache WITHOUT executing any lifecycle scripts
+npm install "$TARGET" --ignore-scripts --no-audit --no-fund --cache /tmp/npm_cache --prefix /tmp/npm_stage > /dev/null 2>&1 || true
+rm -rf /tmp/npm_stage
 ip link set eth0 down
 
 # Capture pre-install resources
 MEM_BEFORE=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
 DISK_BEFORE=$(df /tmp --output=avail | tail -1)
 
-strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --no-audit --no-fund > /dev/null 2>&1
+strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --offline --cache /tmp/npm_cache --no-audit --no-fund > /dev/null 2>&1
 
 # Capture post-install resources
 MEM_AFTER=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
