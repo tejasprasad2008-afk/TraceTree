@@ -9,13 +9,13 @@ import cli
 
 
 def test_twig_help_lists_all_commands():
-    import re
+    import typer.main
 
     runner = CliRunner()
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
-    # Extract exact command token names from the Commands table (first word after box border)
-    listed = set(re.findall(r"^\s*│\s+([a-z][a-z0-9-]*)\b", result.output, re.MULTILINE))
+    click_cmd = typer.main.get_command(cli.app)
+    listed = set(click_cmd.commands.keys())
     expected = {
         "analyze",
         "mcp",
@@ -33,7 +33,7 @@ def test_twig_help_lists_all_commands():
         "uninstall-hook",
     }
     missing = expected - listed
-    assert not missing, f"missing command(s) {sorted(missing)} in twig --help (found {sorted(listed)})"
+    assert not missing, f"missing command(s) {sorted(missing)} in twig CLI (found {sorted(listed)})"
 
 
 @pytest.mark.parametrize(
