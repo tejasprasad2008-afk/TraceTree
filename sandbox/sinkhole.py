@@ -243,6 +243,7 @@ class SinkholeServer:
             chunks: List[bytes] = []
             tail = b""
             total = 0
+            header_end_seen = False
             while total < MAX_HTTP_READ:
                 try:
                     chunk = conn.recv(4096)
@@ -252,8 +253,32 @@ class SinkholeServer:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
-                # Check header boundary without O(N^2) buffer re-joining
-                if port == 80 and b"\r\n\r\n" in (tail + chunk):
+                if port == 80 and not header_end_seen and b"\r\n\r\n" in (tail + chunk):
+                    header_end_seen = True
+                    # Read bounded Content-Length body if present so POST exfil bytes are counted
+                    data_so_far = b"".join(chunks)
+                    hdr_raw, body_so_far = data_so_far.split(b"\r\n\r\n", 1)
+                    target_body = 0
+                    for hline in hdr_raw.decode("latin-1", errors="replace").splitlines()[1:32]:
+                        if hline.lower().startswith("content-length:"):
+                            try:
+                                target_body = max(0, int(hline.split(":", 1)[1].strip()))
+                            except ValueError:
+                                target_body = 0
+                            break
+                    if len(body_so_far) >= target_body:
+                        break
+                    conn.settimeout(0.3)
+                    while len(body_so_far) < target_body and total < MAX_HTTP_READ:
+                        try:
+                            bchunk = conn.recv(min(4096, MAX_HTTP_READ - total))
+                        except socket.timeout:
+                            break
+                        if not bchunk:
+                            break
+                        chunks.append(bchunk)
+                        body_so_far += bchunk
+                        total += len(bchunk)
                     break
                 tail = chunk[-4:]
                 if port == 443 and total >= 128:
