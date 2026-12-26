@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 DEFAULT_OUT_DIR = Path("/Volumes/Lexar/tracetree_training")
@@ -105,15 +105,26 @@ def _append_manifest(path: Path, record: dict) -> None:
         f.write(json.dumps(record) + "\n")
 
 
+_ALLOWED_GITHUB_HOSTS = frozenset({"api.github.com", "raw.githubusercontent.com"})
+
+
+def _is_trusted_github_https_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in _ALLOWED_GITHUB_HOSTS
+
+
 def _http_get_bytes(
     url: str,
     timeout: int = 30,
     github_api: bool = False,
     max_bytes: Optional[int] = None,
 ) -> bytes:
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"Refusing non-HTTPS URL: {url}")
     headers = {"User-Agent": "TraceTree-Dataset-Fetcher/1.0"}
     token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token and ("api.github.com" in url or "raw.githubusercontent.com" in url):
+    if token and _is_trusted_github_https_url(url):
         headers["Authorization"] = f"Bearer {token}"
     if github_api:
         headers["Accept"] = "application/vnd.github+json"
