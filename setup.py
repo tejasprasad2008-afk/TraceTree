@@ -6,7 +6,7 @@ class PostInstallMessage(install):
         install.run(self)
         print("\n" + "="*60)
         print("  TraceTree (cascade-analyzer) installed successfully!")
-        print("  To begin behavioral analysis, run: cascade-analyze --help")
+        print("  To begin behavioral analysis, run: twig --help")
         print("="*60 + "\n")
 
 setup(
@@ -32,14 +32,18 @@ setup(
     ],
     entry_points={
         "console_scripts": [
-            "cascade-analyze=cli:app",
-            "cascade-train=cli:train_cli",
-            "cascade-watch=cli:watch_app",
-            "cascade-check=cli:check_cli",
-            "cascade-scan=cli:scan_app",
-            "cascade-install-hook=cli:install_hook_cli",
-            "cascade-uninstall-hook=cli:uninstall_hook_cli",
-            "cascade-cve-sync=cli:cve_sync_cli",
+            "twig=cli:app",
+            "cascade-analyze=cli:deprecated_cascade_cli",
+            "cascade-train=cli:deprecated_cascade_cli",
+            "cascade-watch=cli:deprecated_cascade_cli",
+            "cascade-check=cli:deprecated_cascade_cli",
+            "cascade-scan=cli:deprecated_cascade_cli",
+            "cascade-install-hook=cli:deprecated_cascade_cli",
+            "cascade-uninstall-hook=cli:deprecated_cascade_cli",
+            "cascade-dashboard=cli:deprecated_cascade_cli",
+            "cascade-cve-sync=cli:deprecated_cascade_cli",
+            "cascade-adaptive-npm=cli:deprecated_cascade_cli",
+            "cascade-audit=cli:deprecated_cascade_cli",
         ],
     },
     cmdclass={

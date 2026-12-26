@@ -10,7 +10,7 @@
   </a>
 </p>
 
-**TraceTree** (cascade-analyzer) is an autonomous security organism designed for the agentic era. It moves beyond simple scanning into a robust, hardened, and scalable detection ecosystem. Like its mascot, the spider, TraceTree weaves a comprehensive web of protection around your development workflow using its eight specialized "legs."
+**TraceTree** (twigr) is an autonomous security organism designed for the agentic era. It moves beyond simple scanning into a robust, hardened, and scalable detection ecosystem. Like its mascot, the spider, TraceTree weaves a comprehensive web of protection around your development workflow using its eight specialized "legs."
 
 ## Status
 
@@ -89,7 +89,7 @@ TraceTree/
 
 ## Autonomous macOS Privacy & Offline Verifier
 
-TraceTree introduces an **Autonomous Privacy & Offline Verifier** (`cascade-audit` / `cascade audit`) that verifies zero-telemetry and local-execution claims of desktop applications (Ollama, Claude Desktop, WhatsApp, Electron tools, etc.):
+TraceTree introduces an **Autonomous Privacy & Offline Verifier** (`twig audit` / `cascade audit`) that verifies zero-telemetry and local-execution claims of desktop applications (Ollama, Claude Desktop, WhatsApp, Electron tools, etc.):
 
 - **Autonomous UI Exploration**: Uses macOS Accessibility (AX via `pyobjc`) for native apps or Chrome DevTools Protocol (CDP) for Electron apps. It scans the live UI hierarchy, finds settings panels, toggles privacy switches, and prompts local generation.
 - **Speculative Action Batches & Drift Detection**: Batches multi-step navigation speculative plans. If a screen transition drifts or an element changes unexpectedly, it halts immediately to avoid mis-clicking.
@@ -230,7 +230,7 @@ source .venv/bin/activate
 
 ```bash
 # Opens the visual, step-by-step first-run wizard in your browser.
-cascade-analyze setup
+twig setup
 ```
 
 On a fresh clone, TraceTree installs the frontend and orchestrator dependencies, then opens the local Workbench. The first-run screen lets you choose **OpenAI**, Anthropic, OpenRouter, or **Ollama**; accept or replace the provider base URL; and enter the model identifier you want to use. Cloud providers require an API key. Ollama runs locally without a key, and the wizard checks for the selected model and pulls `qwen2.5-coder:7b` when it is not installed yet. It saves the selection only to the ignored root `.env` file and asks you to restart the dashboard to load it.
@@ -238,15 +238,15 @@ On a fresh clone, TraceTree installs the frontend and orchestrator dependencies,
 No cloud key is required just to explore the Workbench: choose **Set up later** to start in local mock mode. You can return to the provider wizard by clearing the browser's TraceTree site data, or configure it from the terminal:
 
 ```bash
-cascade-analyze dashboard
+twig dashboard
 ```
 
-The built-in defaults are `https://api.openai.com/v1`, `https://api.anthropic.com`, and `https://openrouter.ai/api/v1`. Copy [.env.example](.env.example) to `.env` if you prefer to configure manually. Run `cascade-analyze dashboard --check` to validate Node, frontend/orchestrator dependencies, and Docker before launching.
+The built-in defaults are `https://api.openai.com/v1`, `https://api.anthropic.com`, and `https://openrouter.ai/api/v1`. Copy [.env.example](.env.example) to `.env` if you prefer to configure manually. Run `twig dashboard --check` to validate Node, frontend/orchestrator dependencies, and Docker before launching.
 
 ### Run an Analysis
 
 ```bash
-cascade-analyze --help
+twig --help
 ```
 
 Output:
@@ -302,71 +302,71 @@ For a malicious package (e.g., a known typosquat):
 
 ## CLI Reference
 
-### `cascade-analyze <target>`
+### `twig <target>`
 
 Analyze a single package, binary, or bulk file.
 
 ```bash
 # PyPI package
-cascade-analyze requests
-cascade-analyze urllib33      # known typosquat
+twig requests
+twig urllib33      # known typosquat
 
 # npm package
-cascade-analyze package.json
+twig package.json
 
 # DMG / EXE
-cascade-analyze suspicious_app.dmg
-cascade-analyze payload.exe
+twig suspicious_app.dmg
+twig payload.exe
 
 # Bulk analysis
-cascade-analyze requirements.txt
-cascade-analyze package.json
+twig requirements.txt
+twig package.json
 
 # Force target type
-cascade-analyze ./some_file --type pip
-cascade-analyze ./some_file --type npm
-cascade-analyze ./some_file --type dmg
-cascade-analyze ./some_file --type exe
+twig ./some_file --type pip
+twig ./some_file --type npm
+twig ./some_file --type dmg
+twig ./some_file --type exe
 ```
 
-**Subcommand: `cascade-analyze mcp`** — MCP server security analysis (see MCP section below).
+**Subcommand: `twig mcp`** — MCP server security analysis (see MCP section below).
 
-**Subcommand: `cascade-analyze watch <repo>`** — Session guardian (see Session Guardian section).
+**Subcommand: `twig watch <repo>`** — Session guardian (see Session Guardian section).
 
-**Subcommand: `cascade-analyze check <file>`** — Quick on-demand scan.
+**Subcommand: `twig check <file>`** — Quick on-demand scan.
 
-### `cascade-watch <repo>`
+### `twig watch <repo>`
 
 Standalone session guardian. Watches a directory for package manifests and runs background sandbox analysis.
 
 ```bash
-cascade-watch ./my-project
-cascade-watch ./my-project --check setup.py    # on-demand scan
-cascade-watch https://github.com/user/repo.git  # URL accepted but not cloned
+twig watch ./my-project
+twig watch ./my-project --check setup.py    # on-demand scan
+twig watch https://github.com/user/repo.git  # URL accepted but not cloned
 ```
 
 Displays a spider mascot in the terminal and polls status in a loop. Press Ctrl+C to stop. Only one watcher per directory is allowed (lockfile at `/tmp/tracetree_sessions/`).
 
-### `cascade-check <file>`
+### `twig check <file>`
 
 Quick one-off analysis of a specific file. Starts a fresh sandbox run and returns a verdict.
 
 ```bash
-cascade-check setup.py
-cascade-check ./payload.exe
+twig check setup.py
+twig check ./payload.exe
 ```
 
-### `cascade-install-hook`
+### `twig install-hook`
 
-Installs a shell hook that runs `cascade-watch` automatically after every `git clone`.
+Installs a shell hook that runs `twig watch` automatically after every `git clone`.
 
 ```bash
-cascade-install-hook
+twig install-hook
 ```
 
 This appends a `source` line to `~/.bashrc` or `~/.zshrc`. The hook script lives at `~/.local/share/tracetree/hooks/shell_hook.sh`. After installation, every `git clone` will launch a background watcher and log to `/tmp/tracetree_<reponame>.log`.
 
-### `cascade-train`
+### `twig train`
 
 Interactive training pipeline. Prompts for a MalwareBazaar API key (optional — can be skipped to train on local datasets only), then:
 
@@ -377,55 +377,55 @@ Interactive training pipeline. Prompts for a MalwareBazaar API key (optional —
 
 ```bash
 export MALWAREBAZAAR_AUTH_KEY="your-key"
-cascade-train
+twig train
 ```
 
-### `cascade-audit <target>`
+### `twig audit <target>`
 
 Autonomously audit native macOS or Electron applications to verify offline and zero-telemetry claims.
 
 ```bash
 # Audit an installed desktop app by name or bundle ID
-cascade-audit Ollama
-cascade-audit "Claude"
-cascade-audit net.whatsapp.WhatsApp
+twig audit Ollama
+twig audit "Claude"
+twig audit net.whatsapp.WhatsApp
 
 # Custom exploration goal and step limits
-cascade-audit Ollama --goal "Verify offline model inference produces zero telemetry" --max-steps 12
+twig audit Ollama --goal "Verify offline model inference produces zero telemetry" --max-steps 12
 
 # Inspect raw LLM reasoning from the previous audit run
-cascade-audit Ollama --peek
+twig audit Ollama --peek
 
 # Audit an Electron app with active Chrome DevTools Protocol debugging
-cascade-audit Slack --cdp-port 9222
+twig audit Slack --cdp-port 9222
 
 # Emit machine-readable audit receipt JSON
-cascade-audit Ollama --output json
+twig audit Ollama --output json
 
 # Test with simulated UI elements (mock mode)
-cascade-audit Ollama --mock
+twig audit Ollama --mock
 ```
 
 ## MCP Server Security Analysis
 
-The `cascade-analyze mcp` subcommand analyzes Model Context Protocol servers for malicious behavior. It runs the server in a sandboxed container, acts as a simulated MCP client to discover and invoke every tool, then classifies the resulting syscall trace.
+The `twig mcp` subcommand analyzes Model Context Protocol servers for malicious behavior. It runs the server in a sandboxed container, acts as a simulated MCP client to discover and invoke every tool, then classifies the resulting syscall trace.
 
 ```bash
 # Analyze an npm MCP server
-cascade-analyze mcp --npm @modelcontextprotocol/server-github
+twig mcp --npm @modelcontextprotocol/server-github
 
 # Analyze a local MCP server project
-cascade-analyze mcp --path ./my-mcp-server
+twig mcp --path ./my-mcp-server
 
 # Allow network (for servers that legitimately need internet)
-cascade-analyze mcp --npm @modelcontextprotocol/server-github --allow-network
+twig mcp --npm @modelcontextprotocol/server-github --allow-network
 
 # Force transport
-cascade-analyze mcp --npm some-package --transport stdio
-cascade-analyze mcp --npm some-package --transport http --port 3000
+twig mcp --npm some-package --transport stdio
+twig mcp --npm some-package --transport http --port 3000
 
 # JSON output
-cascade-analyze mcp --npm some-package --output json
+twig mcp --npm some-package --output json
 ```
 
 ### What MCP analysis does
@@ -467,20 +467,20 @@ cascade-analyze mcp --npm some-package --output json
 
 **`mascot/spider.py`** — `SpiderMascot` class. ASCII spider with 5 states (`idle`, `success`, `warning`, `scanning`, `confused`). Used in the CLI for visual feedback during analysis.
 
-**`hooks/`** — Shell hook system. `shell_hook.sh` wraps the `git` command to intercept `git clone` and start `cascade-watch` in the background. `install_hook.py` is a cross-platform installer that detects bash/zsh and appends the source line to the appropriate RC file.
+**`hooks/`** — Shell hook system. `shell_hook.sh` wraps the `git` command to intercept `git clone` and start `twig watch` in the background. `install_hook.py` is a cross-platform installer that detects bash/zsh and appends the source line to the appropriate RC file.
 
 **`cli.py`** — Typer CLI entry point. Registers all subcommands. Orchestrates the analysis pipeline with Rich progress bars and formatted output panels.
 
 ## Limitations & Blind Spots
 
-- **ML model reliability** — The trained RandomForest model is only as good as its training data. The current model was trained on a small set of packages. For reliable detection, run `cascade-train` with a large, labeled dataset. The IsolationForest fallback is a heuristic baseline, not a production-quality model.
+- **ML model reliability** — The trained RandomForest model is only as good as its training data. The current model was trained on a small set of packages. For reliable detection, run `twig train` with a large, labeled dataset. The IsolationForest fallback is a heuristic baseline, not a production-quality model.
 - **Network sandbox exclusion** — By default, the sandbox disables network access (`ip link set eth0 down`) before running/installing the package to prevent active data exfiltration during scanning. While secure, this means malware requiring network handshakes or C2 connections during installation may not execute its payload, or some legitimate installers that require internet connectivity will fail. To bypass this, pass the `--controlled-network` option to enable controlled/sinkhole network mode.
 - **Container and strace evasion** — Advanced malware can detect it is running inside a Docker container (by checking cgroups, filesystem clues, etc.) or detect that its processes are under `strace`/`ptrace` monitoring (by calling `ptrace(PTRACE_TRACEME, ...)` or checking `TracerPid` in `/proc/self/status`). If evasion is triggered, the malware may terminate early or execute only benign actions, evading detection.
 - **strace requires Linux** — The sandbox runs on Linux inside Docker. On macOS and Windows, Docker runs a Linux VM, which works, but native macOS or Windows syscalls cannot be traced. DMG scripts and EXE binaries are executed in a Linux environment, which limits their behavioral fidelity.
 - **wine64 EXE analysis is best-effort** — Wine translates Windows syscalls to Linux syscalls. Some Windows-specific behavior (registry access, COM objects, Windows API calls) may not produce visible Linux-level syscalls. GUI applications that wait for user input will timeout after 30 seconds.
 - **DMG analysis is limited** — DMG files are extracted with 7z, which may fail on encrypted or uncommon formats. Extracted scripts are run in a Linux container, so macOS-specific behavior (launchd, Keychain, etc.) will not execute.
 - **API implementation** — `api/main.py` is wired to run the actual TraceTree analysis pipeline inside background tasks. It uses an in-memory database (`mock_db`) for job tracking, and requires the `TRACETREE_API_KEYS` environment variable to be set to start.
-- **Session guardian does not clone repos** — `cascade-watch` accepts a URL argument but does not perform `git clone`. It watches the local directory or falls back to the current working directory.
+- **Session guardian does not clone repos** — `twig watch` accepts a URL argument but does not perform `git clone`. It watches the local directory or falls back to the current working directory.
 
 ## Contributing
 

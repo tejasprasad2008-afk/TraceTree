@@ -19,7 +19,7 @@
 
 1. Push the current verdict-contract commit to `codex/dashboard-hackathon`; it is currently local-only and must be on the branch judges can see.
 2. Update the README before recording so it accurately identifies the Build Week Workbench work, the role of Codex/GPT-5.6, setup instructions, and the testing path.
-3. Start Docker Desktop and confirm `docker info` succeeds. Start the dashboard with `cascade-analyze dashboard` and confirm the API, Workbench, and orchestrator are reachable.
+3. Start Docker Desktop and confirm `docker info` succeeds. Start the dashboard with `twig dashboard` and confirm the API, Workbench, and orchestrator are reachable.
 4. Reproduce both screen-recorded scans first. If either result does not match the narration, change the narration to match the result; do not force a clean or malicious claim.
 5. Use the exact Codex model name only if it is visible in the session you will submit. Replace "GPT-5.6" above if your actual session records a different model.
 6. Keep the final exported video below 3:00, public on YouTube, and show only controlled local fixtures.

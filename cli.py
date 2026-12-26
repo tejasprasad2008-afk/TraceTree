@@ -44,7 +44,7 @@ from rich.layout import Layout
 from rich.style import Style
 from sandbox.sandbox import run_sandbox
 
-app = typer.Typer(help="TraceTree Security Analyzer")
+app = typer.Typer(name="twig", help="TraceTree Security Analyzer")
 console = Console()
 
 def print_panel_with_trim(console_obj, content: str, title: str, border_style: str, max_lines: int = 10):
@@ -113,12 +113,12 @@ def show_welcome():
     console.print("\n")
 
     tips = Tree("[bold #FF9966]Getting Started[/]")
-    tips.add("[bold cyan]Analyze a pip package:[/] cascade-analyze <package> --type pip")
-    tips.add("[bold green]Analyze an npm package:[/] cascade-analyze <package> --type npm")
-    tips.add("[bold blue]Analyze a DMG or EXE:[/]   cascade-analyze <file.dmg> --type dmg")
-    tips.add("[bold yellow]Bulk scan files:[/]      cascade-analyze requirements.txt --type bulk")
-    tips.add("[bold magenta]Watch a repo live:[/]    cascade-watch ./my-repo")
-    tips.add("[bold red]Quick check a file:[/]      cascade-check setup.py")
+    tips.add("[bold cyan]Analyze a pip package:[/] twig analyze <package> --type pip")
+    tips.add("[bold green]Analyze an npm package:[/] twig analyze <package> --type npm")
+    tips.add("[bold blue]Analyze a DMG or EXE:[/]   twig analyze <file.dmg> --type dmg")
+    tips.add("[bold yellow]Bulk scan files:[/]      twig analyze requirements.txt --type bulk")
+    tips.add("[bold magenta]Watch a repo live:[/]    twig watch ./my-repo")
+    tips.add("[bold red]Quick check a file:[/]      twig check setup.py")
 
     console.print(Align.center(Panel(
         tips,
@@ -140,7 +140,7 @@ def check_docker_preflight():
         console.print(Panel(
             "[bold red]Docker SDK is not installed.[/]\n"
             "Please run: [bold cyan]pip install docker[/]\n\n"
-            "[bold yellow]Quick Start:[/] Run [bold green]cascade-analyze <target>[/]",
+            "[bold yellow]Quick Start:[/] Run [bold green]twig analyze <target>[/]",
             title="[bold yellow]Preflight Check Failed[/]",
             border_style="red"
         ))
@@ -1557,7 +1557,7 @@ def watch(
         console.print(Panel(
             f"[bold yellow]A watcher is already active for this directory.[/]\n"
             f"Path: [dim]{repo_path}[/]\n\n"
-            f"Use [bold]cascade-check {check}[/] to send an on-demand scan, "
+            f"Use [bold]twig check {check}[/] to send an on-demand scan, "
             f"or stop the existing watcher first.",
             title="[bold]Session Already Running[/]",
             border_style="yellow",
@@ -1766,11 +1766,11 @@ def check(
     elif target_path.is_file():
         console.print(
             f"[bold red]Error:[/] '{file_or_command}' is a local {ext} file, which "
-            "`cascade-analyze check` does not execute directly in the sandbox yet."
+            "`twig check` does not execute directly in the sandbox yet."
         )
         console.print(
             "[dim]Refusing to fall back to pip (which would falsely report CLEAN). "
-            "Use `cascade-analyze scan <path>` for static YARA/secret checks.[/]"
+            "Use `twig scan <path>` for static YARA/secret checks.[/]"
         )
         raise typer.Exit(1)
     else:
@@ -2326,7 +2326,7 @@ def _ensure_node_workspace(npm_path: str, workspace: Path, binary: str, label: s
     if (workspace / "node_modules" / ".bin" / binary).exists():
         return True
     if not install_dependencies:
-        console.print(f"[bold red]✖ {label} dependencies are missing.[/] Run [bold]npm install[/] in [cyan]{workspace.name}/[/] or run [bold]cascade-analyze dashboard[/] to install them automatically.")
+        console.print(f"[bold red]✖ {label} dependencies are missing.[/] Run [bold]npm install[/] in [cyan]{workspace.name}/[/] or run [bold]twig dashboard[/] to install them automatically.")
         return False
     console.print(f"[cyan]Installing {label} dependencies (first run only)...[/]")
     command = [npm_path, "ci"] if (workspace / "package-lock.json").exists() else [npm_path, "install"]
@@ -2357,7 +2357,7 @@ def _ensure_orchestrator_native_modules(npm_path: str, node_path: str, workspace
     if not install_dependencies:
         console.print(
             "[bold red]✖ The orchestrator native dependency was built for a different Node.js version.[/] "
-            "Run [bold]npm rebuild better-sqlite3[/] in [cyan]orchestrator/[/], or run [bold]cascade-analyze dashboard[/] to repair it automatically."
+            "Run [bold]npm rebuild better-sqlite3[/] in [cyan]orchestrator/[/], or run [bold]twig dashboard[/] to repair it automatically."
         )
         return False
     console.print("[cyan]Rebuilding the orchestrator native dependency for this Node.js version...[/]")
@@ -2372,7 +2372,7 @@ def _ensure_orchestrator_native_modules(npm_path: str, node_path: str, workspace
     if rebuild.returncode != 0 or check.returncode != 0:
         console.print(Panel(
             "TraceTree could not rebuild the orchestrator database module for this Node.js version.\n\n"
-            "Run [bold]cd orchestrator && npm install[/], then retry [bold]cascade-analyze dashboard[/].",
+            "Run [bold]cd orchestrator && npm install[/], then retry [bold]twig dashboard[/].",
             title="[bold red]Orchestrator dependency mismatch[/]", border_style="red", expand=False,
         ))
         return False
@@ -2384,7 +2384,7 @@ def _dashboard_preflight(project_root: Path, install_dependencies: bool) -> bool
     node_path = shutil.which("node")
     if not npm_path or not node_path:
         console.print(Panel(
-            "TraceTree Workbench requires Node.js 18 or newer and npm. Install Node.js, then run [bold]cascade-analyze dashboard[/] again.",
+            "TraceTree Workbench requires Node.js 18 or newer and npm. Install Node.js, then run [bold]twig dashboard[/] again.",
             title="[bold red]Node.js required[/]", border_style="red", expand=False,
         ))
         return False
@@ -2454,7 +2454,7 @@ def launch_dashboard(check_only: bool = False, force_setup: bool = False):
     if not _dashboard_preflight(project_root, install_dependencies=not check_only):
         raise typer.Exit(1)
     if check_only:
-        console.print("[green]✔ Dashboard preflight passed. Run [bold]cascade-analyze dashboard[/] to launch it.[/]")
+        console.print("[green]✔ Dashboard preflight passed. Run [bold]twig dashboard[/] to launch it.[/]")
         return
 
     console.print("[cyan]Starting TraceTree Services...[/]\n")
@@ -2585,7 +2585,7 @@ def launch_dashboard(check_only: bool = False, force_setup: bool = False):
             if configured_provider in _LLM_SETUP_PRESETS and not provider_ready:
                 console.print(Panel(
                     f"[yellow]{_LLM_SETUP_PRESETS[configured_provider]['label']} is selected but its local key, base URL, or model is incomplete.[/]\n\n"
-                    "Starting the Workbench in local mock mode so the setup screen remains available. Complete the browser setup or run [bold]cascade-analyze setup[/].",
+                    "Starting the Workbench in local mock mode so the setup screen remains available. Complete the browser setup or run [bold]twig setup[/].",
                     title="[bold yellow]LLM setup needed[/]", border_style="yellow", expand=False,
                 ))
                 env["LLM_PROVIDER"] = "mock"
@@ -2648,7 +2648,7 @@ def launch_dashboard(check_only: bool = False, force_setup: bool = False):
     stopped = [name for proc, name in [(api_proc, "API Engine"), (frontend_proc, "Frontend Client"), (orch_proc, "Orchestrator")] if proc.poll() is not None]
     if stopped:
         console.print(Panel(
-            f"{' and '.join(stopped)} stopped during startup.\n\nRun [bold]cascade-analyze dashboard --check[/] for dependency diagnostics. If this is a provider configuration issue, run [bold]cascade-analyze setup[/] or complete the browser setup screen after starting in local mock mode.",
+            f"{' and '.join(stopped)} stopped during startup.\n\nRun [bold]twig dashboard --check[/] for dependency diagnostics. If this is a provider configuration issue, run [bold]twig setup[/] or complete the browser setup screen after starting in local mock mode.",
             title="[bold red]Dashboard did not start[/]", border_style="red", expand=False,
         ))
         cleanup()
@@ -2805,15 +2805,15 @@ def _cve_sync_cmd(
     Sends relevant CVEs to Ollama (qwen2.5-coder) to extract behavioral indicators.
     Stores results in .tracetree/cve_audit/cve_audit_trail.json.
 
-    The audit trail is automatically consulted during cascade-analyze, cascade-watch,
-    and cascade-check to surface CVEs relevant to the scanned target.
+    The audit trail is automatically consulted during twig analyze, twig watch,
+    and twig check to surface CVEs relevant to the scanned target.
 
     API key guide:
       NVD:      https://nvd.nist.gov/developers/request-an-api-key  (optional, 10x rate limit)
       CISA KEV: no key needed
       OSV.dev:  no key needed
 
-    Run once manually or let cascade-analyze auto-trigger it every 24 hours.
+    Run once manually or let twig auto-trigger it every 24 hours.
     """
     from monitor.cve_sync import sync_cves, check_needs_sync, load_audit_trail
 
@@ -2882,7 +2882,7 @@ def _cve_sync_cmd(
         f"Total CVEs in audit trail: [bold]{trail.get('total_count', 0)}[/]\n"
         f"Last sync:                 [dim]{trail.get('last_sync', 'just now')}[/]\n\n"
         f"[dim]Audit trail → .tracetree/cve_audit/cve_audit_trail.json[/]\n"
-        f"[dim]Next auto-sync triggers in 24 hours via cascade-analyze.[/]\n\n"
+        f"[dim]Next auto-sync triggers in 24 hours via twig.[/]\n\n"
         f"[bold yellow]API Key Guide:[/]\n"
         f"  NVD (10x rate limit): [cyan]nvd.nist.gov/developers/request-an-api-key[/]\n"
         f"  Set as: [cyan]export NVD_API_KEY=your-key-here[/]\n"
@@ -3064,8 +3064,65 @@ def privacy_audit(
 
 
 def audit_cli():
-    """Standalone CLI entrypoint for cascade-audit."""
+    """Standalone CLI entrypoint for twig audit."""
     typer.run(privacy_audit)
+
+
+@app.command(name="train")
+def train_cmd():
+    """Run the TraceTree ML training pipeline."""
+    train_cli()
+
+
+@app.command(name="cve-sync")
+def cve_sync_subcmd(
+    nvd_key: str = typer.Option(
+        None,
+        "--nvd-key",
+        envvar="NVD_API_KEY",
+        help="NVD API key (optional). Get one at nvd.nist.gov/developers/request-an-api-key",
+    ),
+    no_ai: bool = typer.Option(False, "--no-ai", help="Skip AI parsing — store raw CVEs only."),
+    force: bool = typer.Option(False, "--force", "-f", help="Force sync even if <24h since last sync."),
+):
+    """Sync CVE threat intelligence (NVD, CISA KEV, OSV) and parse with AI."""
+    _cve_sync_cmd(nvd_key=nvd_key, no_ai=no_ai, force=force)
+
+
+@app.command(
+    name="adaptive-npm",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def adaptive_npm_cmd(ctx: typer.Context):
+    """Run adaptive npm package analysis."""
+    from npm_adaptive.cli import main as adaptive_main
+    raise typer.Exit(adaptive_main(list(ctx.args)))
+
+
+_LEGACY_COMMAND_MAP = {
+    "cascade-analyze": "twig analyze",
+    "cascade-train": "twig train",
+    "cascade-watch": "twig watch",
+    "cascade-check": "twig check",
+    "cascade-scan": "twig scan",
+    "cascade-install-hook": "twig install-hook",
+    "cascade-uninstall-hook": "twig uninstall-hook",
+    "cascade-dashboard": "twig dashboard",
+    "cascade-cve-sync": "twig cve-sync",
+    "cascade-adaptive-npm": "twig adaptive-npm",
+    "cascade-audit": "twig audit",
+}
+
+
+def deprecated_cascade_cli():
+    """Fail with a clear migration error when any legacy cascade-* command is invoked."""
+    invoked = Path(sys.argv[0]).name if sys.argv else "cascade-analyze"
+    replacement = _LEGACY_COMMAND_MAP.get(invoked, "twig")
+    sys.stderr.write(
+        f"Error: '{invoked}' has been replaced by 'twig'.\n"
+        f"Run `{replacement} [options]` instead (see `twig --help`).\n"
+    )
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":
