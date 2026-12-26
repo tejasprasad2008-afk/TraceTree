@@ -121,6 +121,7 @@ O_RDONLY = 0
 O_WRONLY = 1
 O_RDWR = 2
 O_CREAT = 64
+O_EXCL = 128
 O_TRUNC = 512
 O_APPEND = 1024
 WRITE_FLAGS_MASK = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND
@@ -161,6 +162,50 @@ def _is_write_intent(event: Dict[str, Any]) -> bool:
             return True
 
     return False
+
+
+def _is_write_only_create(event: Dict[str, Any]) -> bool:
+    """
+    Return True only when open proves successful exclusive creation of a new file:
+    O_WRONLY|O_CREAT|O_EXCL (never O_RDONLY/O_RDWR) and retval >= 0.
+    """
+    details = event.get("details", {})
+    retval = event.get("retval")
+    if retval is None:
+        retval = details.get("retval")
+    if not isinstance(retval, int) or isinstance(retval, bool) or retval < 0:
+        return False
+
+    flags_val = details.get("flags")
+    if isinstance(flags_val, int):
+        return (
+            (flags_val & O_ACCMODE) == O_WRONLY
+            and (flags_val & O_CREAT) != 0
+            and (flags_val & O_EXCL) != 0
+        )
+    if isinstance(flags_val, str):
+        tokens = {tok.strip() for tok in flags_val.replace("|", ",").split(",") if tok.strip()}
+        return {"O_WRONLY", "O_CREAT", "O_EXCL"}.issubset(tokens) and "O_RDWR" not in tokens
+    if isinstance(flags_val, list):
+        flag_set = set(flags_val)
+        return {"O_WRONLY", "O_CREAT", "O_EXCL"}.issubset(flag_set) and "O_RDWR" not in flag_set
+    return False
+
+
+def _is_temp_non_system_credential_path(norm_path: str) -> bool:
+    """
+    True only for basename-matched credential names under /tmp/ (e.g. unpacked
+    package test fixtures), excluding system and home/cloud credential dirs.
+    """
+    if not norm_path.startswith("/tmp/"):
+        return False
+    if norm_path in CREDENTIAL_EXACT_PATHS:
+        return False
+    if any(norm_path.startswith(prefix) for prefix in CREDENTIAL_PATH_PREFIXES):
+        return False
+    if any(seg in norm_path for seg in ("/.ssh/", "/.aws/", "/.kube/", "/.azure/", "/.gcloud/", "/gcloud/")):
+        return False
+    return True
 
 
 def _get_target_path(event: Dict[str, Any]) -> str:
@@ -323,6 +368,9 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
 
     # Track paths written during this execution: normalized_path -> list of sequence_ids
     written_paths: Dict[str, List[int]] = {}
+    # Track /tmp basename-matched credential files created by this run (O_WRONLY|O_CREAT)
+    # so unpacking a package's own tests/.env or example id_ecdsa does not false-positive.
+    created_temp_creds: Set[str] = set()
 
     for evt in events:
         seq_id = evt.get("sequence_id")
@@ -436,11 +484,23 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
                         )
                     )
 
+        # Revoke temp credential exemption if the path is unlinked or renamed
+        elif evt_type in ("unlink", "unlinkat", "rename", "renameat", "renameat2"):
+            rm_path = _get_target_path(evt)
+            if rm_path:
+                created_temp_creds.discard(os.path.normpath(rm_path))
+
         # Rule 3: open of /etc/shadow, /etc/sudoers, ssh private keys, cloud credential files
         elif evt_type in ("open", "openat", "openat2"):
             target_path = _get_target_path(evt)
             if _is_credential_path(target_path):
                 norm_cred = os.path.normpath(target_path)
+                if _is_temp_non_system_credential_path(norm_cred):
+                    if _is_write_only_create(evt):
+                        created_temp_creds.add(norm_cred)
+                        continue
+                    if norm_cred in created_temp_creds:
+                        continue
                 item_counter += 1
                 evidence_items.append(
                     EvidenceItem(

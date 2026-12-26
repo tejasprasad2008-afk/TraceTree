@@ -363,8 +363,8 @@ def main():
         console.print("\n[bold green]🎉 TraceTree setup completed successfully![/]\n")
         console.print("[bold]Key TraceTree Commands:[/] ")
         console.print("   • [bold cyan]cascade analyze <target>[/]      Behavioral cascade sandbox analysis")
-        console.print("   • [bold cyan]cascade-audit <target>[/]        Autonomous macOS Privacy & Offline Verifier")
-        console.print("   • [bold cyan]cascade-dashboard[/]             Launch workbench web dashboard\n")
+        console.print("   • [bold cyan]twig audit <target>[/]             Autonomous macOS Privacy & Offline Verifier")
+        console.print("   • [bold cyan]twig dashboard[/]                  Launch workbench web dashboard\n")
     else:
         console.print("\n[bold red]❌ TraceTree setup failed or was partially completed.[/]\n")
         sys.exit(1)

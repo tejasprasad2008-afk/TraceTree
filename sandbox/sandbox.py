@@ -476,6 +476,36 @@ echo "[zip] Analysis complete" >&2
 # --------------------------------------------------------------------------- #
 
 
+def _inject_sinkhole_script(script: str) -> str:
+    """
+    Start the zero-egress in-container DNS/HTTP/TLS-SNI sinkhole right after
+    `ip link set eth0 down` (so download steps still use normal DNS first, and
+    the sinkhole PID is never attached to strace).
+    """
+    marker = "ip link set eth0 down"
+    if marker not in script:
+        return script
+    start_block = (
+        f"{marker}\n"
+        "# Start zero-egress local DNS/HTTP/TLS-SNI sinkhole outside strace\n"
+        "rm -f /tmp/tt_sinkhole_ready /tmp/sinkhole_events.jsonl\n"
+        "TT_SINKHOLE_LOG=/tmp/sinkhole_events.jsonl TT_SINKHOLE_READY=/tmp/tt_sinkhole_ready "
+        "python3 /tracetree_sinkhole.py >/tmp/tt_sinkhole.err 2>&1 &\n"
+        "TT_SINKHOLE_PID=$!\n"
+        "for _tt_i in $(seq 1 40); do [ -f /tmp/tt_sinkhole_ready ] && break; sleep 0.05; done\n"
+        "if [ -f /tmp/tt_sinkhole_ready ]; then printf 'nameserver 127.0.0.1\\noptions timeout:1 attempts:1\\n' > /etc/resolv.conf; fi\n"
+    )
+    updated = script.replace(marker, start_block, 1)
+    updated += '\nif [ -n "${TT_SINKHOLE_PID:-}" ]; then kill "$TT_SINKHOLE_PID" 2>/dev/null || true; wait "$TT_SINKHOLE_PID" 2>/dev/null || true; fi\n'
+    return updated
+
+
+def _summarize_sinkhole_events(raw_bytes: bytes) -> Dict[str, Any]:
+    """Delegate to sandbox.sinkhole.summarize_sinkhole_events (single source of truth)."""
+    from sandbox.sinkhole import summarize_sinkhole_events
+    return summarize_sinkhole_events(raw_bytes)
+
+
 def run_sandbox(
     target: str,
     target_type: str = "pip",
@@ -531,6 +561,9 @@ def run_sandbox(
         log_dir = Path.cwd() / "logs"
         log_dir.mkdir(exist_ok=True)
         log_file_path = log_dir / f"{Path(target).name}_{target_type}_strace.log"
+        stale_sidecar = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
+        if stale_sidecar.exists():
+            stale_sidecar.unlink()
         
         env_vars = os.environ.copy()
         if env:
@@ -659,21 +692,31 @@ echo '{"peak_memory_kb": '"$MEM_USED"', "disk_used_kb": '"$DISK_USED"', "file_co
 RESOURCE_FILE="/tmp/resources.json"
 echo '{"initial": {"mem_total_kb": '$(grep MemTotal /proc/meminfo | awk '{print $2}')', "cpu_count": '$(nproc)'}, "samples": []}' > "$RESOURCE_FILE"
 
-mkdir -p /tmp/pkg /tmp/pkg_extracted
+mkdir -p /tmp/pkg /tmp/pkg_extracted /tmp/npm_cache /tmp/npm_stage
 npm pack "$TARGET" --pack-destination /tmp/pkg > /dev/null 2>&1 || true
 for f in /tmp/pkg/*.tgz; do
     if [ -f "$f" ]; then
         tar -xf "$f" -C /tmp/pkg_extracted 2>/dev/null || true
     fi
 done
-npm install "$TARGET" --global --dry-run > /dev/null 2>&1
+# Prefetch $TARGET + transitive deps into local cache WITHOUT executing any lifecycle scripts
+if npm install "$TARGET" --ignore-scripts --no-audit --no-fund --cache /tmp/npm_cache --prefix /tmp/npm_stage > /tmp/npm_prefetch.log 2>&1; then
+    echo "0" > /tmp/npm_prefetch.rc
+else
+    echo "$?" > /tmp/npm_prefetch.rc
+fi
+rm -rf /tmp/npm_stage
 ip link set eth0 down
 
 # Capture pre-install resources
 MEM_BEFORE=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
 DISK_BEFORE=$(df /tmp --output=avail | tail -1)
 
-strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --no-audit --no-fund > /dev/null 2>&1
+if strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --offline --cache /tmp/npm_cache --no-audit --no-fund > /tmp/npm_install.log 2>&1; then
+    echo "0" > /tmp/npm_install.rc
+else
+    echo "$?" > /tmp/npm_install.rc
+fi
 
 # Capture post-install resources
 MEM_AFTER=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
@@ -753,6 +796,20 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
         if controlled_network:
             sandbox_script = sandbox_script.replace("ip link set eth0 down", "echo 'Controlled network: keeping eth0 up'")
             sandbox_script = sandbox_script.replace("ip link set eth0 down 2>/dev/null || true", "echo 'Controlled network: keeping eth0 up'")
+
+        # Enable zero-egress in-container sinkhole for offline strace pip/mcp/npm runs
+        use_sinkhole = (
+            engine == "strace"
+            and not controlled_network
+            and target_type in ("pip", "mcp", "npm")
+            and (Path(__file__).parent / "sinkhole.py").exists()
+        )
+        if use_sinkhole:
+            volumes[str((Path(__file__).parent / "sinkhole.py").resolve())] = {
+                "bind": "/tracetree_sinkhole.py",
+                "mode": "ro",
+            }
+            sandbox_script = _inject_sinkhole_script(sandbox_script)
 
         timeout = 180 if target_type == "exe" else (120 if target_type == "dmg" else 60)
 
@@ -970,6 +1027,63 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                             resource_data = _json.loads(extracted_f.read().decode("utf-8"))
             except Exception:
                 pass  # Resource data is optional
+
+            if target_type == "npm":
+                pf_rc = ""
+                inst_rc = ""
+                for rc_path, key in (("/tmp/npm_prefetch.rc", "pf"), ("/tmp/npm_install.rc", "inst")):
+                    try:
+                        rc_stream, _ = container.get_archive(rc_path)
+                        with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as rc_tar:
+                            for chunk in rc_stream:
+                                rc_tar.write(chunk)
+                            rc_tar.seek(0)
+                            with tarfile.open(fileobj=rc_tar, mode="r:*") as tar:
+                                ef = tar.extractfile(tar.getmembers()[0])
+                                if ef:
+                                    val = ef.read().decode("utf-8", errors="replace").strip()
+                                    if key == "pf":
+                                        pf_rc = val
+                                    else:
+                                        inst_rc = val
+                    except Exception:
+                        pass
+                if pf_rc and pf_rc != "0" and inst_rc and inst_rc != "0":
+                    console.print(
+                        f"[bold red]Error:[/] npm prefetch exited {pf_rc} and offline install exited {inst_rc}; "
+                        f"target lifecycle scripts were not executed."
+                    )
+                    return ""
+
+            # Retrieve optional zero-egress sinkhole telemetry (saved as sidecar JSONL).
+            # Always clear any stale sidecar from an earlier scan of the same target.
+            sh_out = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
+            if sh_out.exists():
+                sh_out.unlink()
+            if use_sinkhole:
+                try:
+                    sh_stream, _ = container.get_archive("/tmp/sinkhole_events.jsonl")
+                    with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as sh_tar:
+                        for chunk in sh_stream:
+                            sh_tar.write(chunk)
+                        sh_tar.seek(0)
+                        with tarfile.open(fileobj=sh_tar, mode="r:*") as tar:
+                            member = tar.getmembers()[0]
+                            extracted_sh = tar.extractfile(member)
+                            if extracted_sh:
+                                sh_bytes = extracted_sh.read()
+                                if sh_bytes.strip():
+                                    sh_out.write_bytes(sh_bytes)
+                                    sh_sum = _summarize_sinkhole_events(sh_bytes)
+                                    dom_str = ", ".join(sh_sum["domains"][:5]) or "-"
+                                    console.print(
+                                        f"[bold yellow]Sinkhole captured offline network attempts:[/] "
+                                        f"dns={sh_sum['dns_queries']} http={sh_sum['http_hits']} "
+                                        f"tls={sh_sum['tls_hits']} bytes={sh_sum['bytes_received']} "
+                                        f"domains=({dom_str})"
+                                    )
+                except Exception:
+                    pass  # Sinkhole telemetry is optional
 
             # Check if the log has real content
             log_size = log_file_path.stat().st_size

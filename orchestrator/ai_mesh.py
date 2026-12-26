@@ -945,6 +945,24 @@ def build_behavior_receipt(
     if engine == "ebpf":
         artifacts_block["ebpf_log_sha256"] = strace_hash
 
+    observed_behavior: Dict[str, Any] = {
+        "process_count": process_count,
+        "file_write_count": file_write_count,
+        "external_connect_count": external_connect,
+        "sensitive_file_read_count": sensitive_read,
+        "matched_signatures": matched_sigs,
+        "matched_temporal_patterns": matched_temps,
+    }
+    if log_path:
+        try:
+            from sandbox.sinkhole import load_sinkhole_summary
+            sh_summary = load_sinkhole_summary(log_path)
+            if sh_summary:
+                observed_behavior["sinkhole"] = sh_summary
+        except Exception as _sh_err:
+            import logging as _logging
+            _logging.getLogger(__name__).warning("Failed to load sinkhole summary: %s", _sh_err)
+
     receipt = {
         "schema": "tracetree.behavior_receipt.v1",
         "run_id": f"tracetree-{_uuid.uuid4()}",
@@ -962,14 +980,7 @@ def build_behavior_receipt(
             "image_digest": "mock:container-digest-not-resolved"  # placeholder — resolve real digest at build time
         },
         "artifacts": artifacts_block,
-        "observed_behavior": {
-            "process_count": process_count,
-            "file_write_count": file_write_count,
-            "external_connect_count": external_connect,
-            "sensitive_file_read_count": sensitive_read,
-            "matched_signatures": matched_sigs,
-            "matched_temporal_patterns": matched_temps
-        },
+        "observed_behavior": observed_behavior,
         "verdict": {
             "decision": decision,
             "confidence": round(risk_score / 100.0, 3),

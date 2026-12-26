@@ -13,7 +13,7 @@
   </a>
 </p>
 
-**TraceTree** (`cascade-analyze`) is a runtime behavioral sandbox for auditing untrusted **MCP servers**, **PyPI/npm packages**, and binaries before trusting them. It runs targets inside an isolated Docker container, traces syscalls via `strace` or an experimental Linux eBPF ring-buffer engine, builds a process/file/network graph, and emits a three-state verdict (`CLEAN`, `NEEDS_REVIEW`, `MALICIOUS`) plus a JSON/SARIF behavior receipt.
+**TraceTree** (`twig`) is a runtime behavioral sandbox for auditing untrusted **MCP servers**, **PyPI/npm packages**, and binaries before trusting them. It runs targets inside an isolated Docker container, traces syscalls via `strace` or an experimental Linux eBPF ring-buffer engine, builds a process/file/network graph, and emits a three-state verdict (`CLEAN`, `NEEDS_REVIEW`, `MALICIOUS`) plus a JSON/SARIF behavior receipt.
 
 ## How It Works
 
@@ -46,20 +46,20 @@ source .venv/bin/activate
 ### Run
 ```bash
 # Scan a PyPI or npm package
-cascade-analyze requests
-cascade-analyze package.json
+twig analyze requests
+twig analyze package.json
 
 # Audit an MCP server (stdio or HTTP/SSE)
-cascade-analyze mcp --npm @modelcontextprotocol/server-filesystem
+twig mcp --npm @modelcontextprotocol/server-filesystem
 
 # Run with experimental Linux eBPF capture (requires built loader & CAP_BPF)
-cascade-analyze requests --engine ebpf --loader-path tracetree-loader
+twig analyze requests --engine ebpf --loader-path tracetree-loader
 
 # Launch the local Workbench UI
-cascade-analyze dashboard
+twig dashboard
 ```
 
-Other entrypoints: `cascade-watch <repo>` (background repo watcher), `cascade-check <file>`, `cascade-install-hook`, `cascade-audit <target>` (macOS privacy verifier), and `cascade-train`.
+Other entrypoints: `twig watch <repo>` (background repo watcher), `twig check <file>`, `twig install-hook`, `twig audit <target>` (macOS privacy verifier), and `twig train`.
 
 ## Status & Known Limitations
 
