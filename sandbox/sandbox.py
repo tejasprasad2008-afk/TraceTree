@@ -1017,7 +1017,11 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
             except Exception:
                 pass  # Resource data is optional
 
-            # Retrieve optional zero-egress sinkhole telemetry (saved as sidecar JSONL)
+            # Retrieve optional zero-egress sinkhole telemetry (saved as sidecar JSONL).
+            # Always clear any stale sidecar from an earlier scan of the same target.
+            sh_out = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
+            if sh_out.exists():
+                sh_out.unlink()
             if use_sinkhole:
                 try:
                     sh_stream, _ = container.get_archive("/tmp/sinkhole_events.jsonl")
@@ -1031,7 +1035,6 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                             if extracted_sh:
                                 sh_bytes = extracted_sh.read()
                                 if sh_bytes.strip():
-                                    sh_out = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
                                     sh_out.write_bytes(sh_bytes)
                                     sh_sum = _summarize_sinkhole_events(sh_bytes)
                                     dom_str = ", ".join(sh_sum["domains"][:5]) or "-"
