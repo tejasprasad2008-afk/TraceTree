@@ -147,6 +147,59 @@ def parse_http_preview(data: bytes) -> Dict[str, str]:
     return {"method": method, "path": path, "host": host}
 
 
+def summarize_sinkhole_events(raw_bytes: bytes) -> Dict[str, Any]:
+    """Summarize sinkhole JSONL bytes without exposing raw payload content."""
+    dns_queries = 0
+    http_hits = 0
+    tls_hits = 0
+    bytes_received = 0
+    domains = set()
+    for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        proto = evt.get("proto")
+        if proto == "dns":
+            dns_queries += 1
+            if evt.get("domain"):
+                domains.add(str(evt["domain"]).lower())
+        elif proto == "http":
+            http_hits += 1
+            bytes_received += int(evt.get("bytes_received", 0) or 0)
+            if evt.get("host"):
+                domains.add(str(evt["host"]).lower())
+        elif proto == "tls":
+            tls_hits += 1
+            bytes_received += int(evt.get("bytes_received", 0) or 0)
+            if evt.get("sni"):
+                domains.add(str(evt["sni"]).lower())
+    return {
+        "dns_queries": dns_queries,
+        "http_hits": http_hits,
+        "tls_hits": tls_hits,
+        "bytes_received": bytes_received,
+        "domains": sorted(domains)[:20],
+    }
+
+
+def load_sinkhole_summary(log_path: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Load and summarize `<log_stem>_sinkhole.jsonl` beside a trace log, or return None."""
+    if not log_path:
+        return None
+    lp = Path(log_path)
+    sh_path = lp.with_name(f"{lp.stem}_sinkhole.jsonl")
+    if not sh_path.exists() or sh_path.stat().st_size == 0:
+        return None
+    summary = summarize_sinkhole_events(sh_path.read_bytes())
+    if summary["dns_queries"] > 0 or summary["http_hits"] > 0 or summary["tls_hits"] > 0:
+        return summary
+    return None
+
+
 class SinkholeServer:
     def __init__(self, log_path: Path, bind_ip: str = SINKHOLE_IP) -> None:
         self.log_path = log_path
@@ -155,6 +208,7 @@ class SinkholeServer:
         self._lock = threading.Lock()
         self._count = 0
         self._sockets: List[socket.socket] = []
+        self._conn_sem = threading.BoundedSemaphore(32)
 
     def _record(self, event: Dict) -> None:
         with self._lock:
@@ -165,12 +219,7 @@ class SinkholeServer:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event) + "\n")
 
-    def _serve_dns(self, port: int = 53) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.bind_ip, port))
-        sock.settimeout(0.5)
-        self._sockets.append(sock)
+    def _serve_dns(self, sock: socket.socket, port: int = 53) -> None:
         while not self.stop_event.is_set():
             try:
                 data, addr = sock.recvfrom(MAX_DNS_PACKET)
@@ -192,6 +241,7 @@ class SinkholeServer:
         try:
             conn.settimeout(1.5)
             chunks: List[bytes] = []
+            tail = b""
             total = 0
             while total < MAX_HTTP_READ:
                 try:
@@ -202,8 +252,10 @@ class SinkholeServer:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
-                if port == 80 and b"\r\n\r\n" in b"".join(chunks):
+                # Check header boundary without O(N^2) buffer re-joining
+                if port == 80 and b"\r\n\r\n" in (tail + chunk):
                     break
+                tail = chunk[-4:]
                 if port == 443 and total >= 128:
                     break
             data = b"".join(chunks)
@@ -226,14 +278,9 @@ class SinkholeServer:
                     pass
         finally:
             conn.close()
+            self._conn_sem.release()
 
-    def _serve_tcp(self, port: int) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.bind_ip, port))
-        sock.listen(16)
-        sock.settimeout(0.5)
-        self._sockets.append(sock)
+    def _serve_tcp(self, sock: socket.socket, port: int) -> None:
         while not self.stop_event.is_set():
             try:
                 conn, _addr = sock.accept()
@@ -241,14 +288,38 @@ class SinkholeServer:
                 continue
             except OSError:
                 break
+            if not self._conn_sem.acquire(blocking=False):
+                conn.close()
+                continue
             threading.Thread(target=self._handle_tcp, args=(conn, port), daemon=True).start()
 
     def run_forever(self) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Bind ALL sockets BEFORE writing TT_SINKHOLE_READY (eliminates startup race)
+        dns_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        dns_sock.bind((self.bind_ip, 53))
+        dns_sock.settimeout(0.5)
+
+        http_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        http_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        http_sock.bind((self.bind_ip, 80))
+        http_sock.listen(16)
+        http_sock.settimeout(0.5)
+
+        tls_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tls_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tls_sock.bind((self.bind_ip, 443))
+        tls_sock.listen(16)
+        tls_sock.settimeout(0.5)
+
+        with self._lock:
+            self._sockets = [dns_sock, http_sock, tls_sock]
+
         threads = [
-            threading.Thread(target=self._serve_dns, args=(53,), daemon=True),
-            threading.Thread(target=self._serve_tcp, args=(80,), daemon=True),
-            threading.Thread(target=self._serve_tcp, args=(443,), daemon=True),
+            threading.Thread(target=self._serve_dns, args=(dns_sock, 53), daemon=True),
+            threading.Thread(target=self._serve_tcp, args=(http_sock, 80), daemon=True),
+            threading.Thread(target=self._serve_tcp, args=(tls_sock, 443), daemon=True),
         ]
         for t in threads:
             t.start()
@@ -257,7 +328,9 @@ class SinkholeServer:
             Path(ready).write_text("ready\n", encoding="utf-8")
         while not self.stop_event.is_set():
             time.sleep(0.1)
-        for sock in self._sockets:
+        with self._lock:
+            sockets = list(self._sockets)
+        for sock in sockets:
             try:
                 sock.close()
             except OSError:
