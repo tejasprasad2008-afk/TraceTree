@@ -188,3 +188,40 @@ def test_sinkhole_handle_tcp_counts_second_packet_post_body(tmp_path):
     assert rec["method"] == "POST"
     assert rec["host"] == "evil.test"
     assert rec["bytes_received"] == len(hdr) + len(body)
+
+
+def test_sinkhole_handle_tcp_reads_fragmented_long_tls_client_hello(tmp_path):
+    """Long ClientHello split at byte 128 must still extract full SNI."""
+    import json, socket, threading, time
+    from sandbox.sinkhole import SinkholeServer
+
+    long_sni = ("a" * 60) + ".example.test"
+    ch = _make_client_hello(long_sni)
+    assert len(ch) > 128
+
+    log_file = tmp_path / "sh_tls.jsonl"
+    srv = SinkholeServer(log_path=log_file)
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(1)
+    port = server_sock.getsockname()[1]
+
+    def _accept():
+        conn, _ = server_sock.accept()
+        srv._conn_sem.acquire()
+        srv._handle_tcp(conn, 443)
+
+    t = threading.Thread(target=_accept, daemon=True)
+    t.start()
+
+    client = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+    client.sendall(ch[:128])
+    time.sleep(0.05)
+    client.sendall(ch[128:])
+    client.close()
+    t.join(timeout=2.0)
+    server_sock.close()
+
+    rec = json.loads(log_file.read_text(encoding="utf-8").strip())
+    assert rec["proto"] == "tls"
+    assert rec["sni"] == long_sni

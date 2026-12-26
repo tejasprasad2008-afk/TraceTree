@@ -281,8 +281,17 @@ class SinkholeServer:
                         total += len(bchunk)
                     break
                 tail = chunk[-4:]
-                if port == 443 and total >= 128:
-                    break
+                if port == 443:
+                    # Wait for the complete TLS record (5-byte header + record length) up to MAX_HTTP_READ
+                    tls_so_far = b"".join(chunks)
+                    if len(tls_so_far) >= 5:
+                        if tls_so_far[0] != 0x16:
+                            break
+                        rec_len = int.from_bytes(tls_so_far[3:5], "big")
+                        if len(tls_so_far) >= 5 + rec_len:
+                            break
+                    elif total >= 128:
+                        break
             data = b"".join(chunks)
             if port == 443:
                 sni = parse_tls_sni(data)

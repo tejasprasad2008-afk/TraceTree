@@ -206,18 +206,21 @@ def stage_preflight(rec: SmokeRecorder) -> None:
         rec.add("preflight", "docker_info", "FAIL", time.monotonic() - t0, error=str(exc))
 
     t0 = time.monotonic()
-    cp = run_cmd([DOCKER_BIN, "image", "inspect", SANDBOX_IMAGE, "--format", "{{.Id}} {{.Architecture}}"], timeout=15)
-    rec.add(
-        "preflight",
-        "sandbox_image",
-        "PASS" if cp.returncode == 0 else "FAIL",
-        time.monotonic() - t0,
-        cp.returncode,
-        cp.stdout,
-        cp.stderr,
-        "" if cp.returncode == 0 else f"{SANDBOX_IMAGE} missing",
-        details={"summary": cp.stdout.strip()},
-    )
+    try:
+        cp = run_cmd([DOCKER_BIN, "image", "inspect", SANDBOX_IMAGE, "--format", "{{.Id}} {{.Architecture}}"], timeout=15)
+        rec.add(
+            "preflight",
+            "sandbox_image",
+            "PASS" if cp.returncode == 0 else "FAIL",
+            time.monotonic() - t0,
+            cp.returncode,
+            cp.stdout,
+            cp.stderr,
+            "" if cp.returncode == 0 else f"{SANDBOX_IMAGE} missing",
+            details={"summary": cp.stdout.strip()},
+        )
+    except Exception as exc:
+        rec.add("preflight", "sandbox_image", "FAIL", time.monotonic() - t0, error=str(exc))
 
     modules = [
         "sandbox.sandbox",
@@ -289,21 +292,26 @@ def stage_cli_surface(rec: SmokeRecorder) -> None:
             rec.add("cli_help", name, "FAIL", time.monotonic() - t0, error=str(exc))
 
     cli_probes = [
-        ("dashboard_check", [dash_bin, "dashboard", "--check"], {0, 1}),
-        ("scan_benign_pkg", [cli_bin, "scan", "test_targets/benign_pkg", "--no-exit-code"], {0}),
-        ("scan_malicious_pkg", [cli_bin, "scan", "test_targets/malicious_pkg", "--no-exit-code"], {0}),
-        ("scan_adv_mcp", [cli_bin, "scan", "test_targets/adversarial_mcp_server", "--no-exit-code"], {0}),
-        ("check_benign_pkg", [cli_bin, "check", "test_targets/benign_pkg/math_utils.py"], {0, 1, 2}),
-        ("check_malicious_pkg", [cli_bin, "check", "test_targets/malicious_pkg/setup.py"], {0, 1, 2}),
-        ("analyze_six_cli", [cli_bin, "analyze", "six", "--type", "pip"], {0, 2}),
+        ("dashboard_check", [dash_bin, "dashboard", "--check"], {0, 1}, ""),
+        ("scan_benign_pkg", [cli_bin, "scan", "test_targets/benign_pkg", "--no-exit-code"], {0}, ""),
+        ("scan_malicious_pkg", [cli_bin, "scan", "test_targets/malicious_pkg", "--no-exit-code"], {0}, ""),
+        ("scan_adv_mcp", [cli_bin, "scan", "test_targets/adversarial_mcp_server", "--no-exit-code"], {0}, ""),
+        ("check_benign_pkg", [cli_bin, "check", "test_targets/benign_pkg/math_utils.py"], {1}, "does not execute directly"),
+        ("check_malicious_pkg", [cli_bin, "check", "test_targets/malicious_pkg/setup.py"], {1}, "does not execute directly"),
+        ("analyze_six_cli", [cli_bin, "analyze", "six", "--type", "pip"], {0, 2}, ""),
     ]
-    for name, cmd, ok_codes in cli_probes:
+    for name, cmd, ok_codes, required_msg in cli_probes:
         t0 = time.monotonic()
         try:
             cp = run_cmd(cmd, timeout=150)
             (rec.logs_dir / f"cli_{name}.stdout.log").write_text(cp.stdout or "", encoding="utf-8")
             (rec.logs_dir / f"cli_{name}.stderr.log").write_text(cp.stderr or "", encoding="utf-8")
-            status = "PASS" if cp.returncode in ok_codes else "WARN"
+            combined = f"{cp.stdout or ''}\n{cp.stderr or ''}"
+            msg_ok = (not required_msg) or (required_msg in combined)
+            status = "PASS" if (cp.returncode in ok_codes and msg_ok) else "FAIL"
+            err = ""
+            if status != "PASS":
+                err = f"unexpected exit {cp.returncode}" if cp.returncode not in ok_codes else f"missing expected text: {required_msg!r}"
             rec.add(
                 "cli_probe",
                 name,
@@ -312,7 +320,7 @@ def stage_cli_surface(rec: SmokeRecorder) -> None:
                 cp.returncode,
                 cp.stdout,
                 cp.stderr,
-                "" if status == "PASS" else f"unexpected exit {cp.returncode}",
+                err,
                 details={"summary": f"exit {cp.returncode}"},
             )
         except Exception as exc:
@@ -347,7 +355,8 @@ def _evaluate_strace_log(
     temporal = detect_temporal_patterns(parsed)
     parsed.setdefault("stats", {})["temporal_pattern_count"] = len(temporal)
     sigs = match_signatures(parsed, load_signatures())
-    graph_data = build_cascade_graph(parsed)
+    parsed.setdefault("stats", {})["signature_count"] = len(sigs)
+    graph_data = build_cascade_graph(parsed, sigs)
     features = map_features(graph_data, parsed)
     finite_ok = len(features) == len(FEATURE_COLUMNS) and all(math.isfinite(float(v)) for v in features)
 
@@ -424,6 +433,9 @@ def _run_isolated_container_strace(
     )
     out_mount = log_out.parent
     out_mount.mkdir(parents=True, exist_ok=True)
+    for stale in (log_out, out_mount / "target.out"):
+        if stale.exists():
+            stale.unlink()
     cname = f"tt-smoke-{int(time.time() * 1000)}"
     cmd = [
         DOCKER_BIN,
@@ -530,7 +542,7 @@ def stage_yara_and_unit_tests(rec: SmokeRecorder) -> None:
 
     t0 = time.monotonic()
     try:
-        matches = scan_with_yara(str(REPO_ROOT / "test_targets" / "malicious_pkg"))
+        matches = scan_with_yara(package_dir=str(REPO_ROOT / "test_targets" / "malicious_pkg"))
         rec.add("static_yara", "test_targets/malicious_pkg", "PASS", time.monotonic() - t0, details={"summary": f"yara_matches={len(matches)}"})
     except Exception as exc:
         rec.add("static_yara", "test_targets/malicious_pkg", "FAIL", time.monotonic() - t0, error=f"{type(exc).__name__}: {exc}")
@@ -578,19 +590,22 @@ def main() -> int:
     rec = SmokeRecorder(out_dir)
     print(f"TraceTree Smoke Traversal -> {out_dir}")
     print("=" * 64)
-    if "--replay-only" in sys.argv:
-        stage_replay_saved_logs(rec)
-    else:
-        stage_preflight(rec)
-        stage_cli_surface(rec)
-        stage_sandbox_pipeline(rec)
-        stage_yara_and_unit_tests(rec)
-    rec.flush_outputs()
+    try:
+        if "--replay-only" in sys.argv:
+            stage_replay_saved_logs(rec)
+        else:
+            stage_preflight(rec)
+            stage_cli_surface(rec)
+            stage_sandbox_pipeline(rec)
+            stage_yara_and_unit_tests(rec)
+    finally:
+        rec.flush_outputs()
     print("=" * 64)
     print(f"Report:   {rec.report_path}")
     print(f"JSONL:    {rec.jsonl_path}")
     print(f"Features: {rec.csv_path}")
-    return 0
+    failed = sum(1 for r in rec.results if r.get("status") == "FAIL")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

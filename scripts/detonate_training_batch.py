@@ -72,6 +72,7 @@ CSV_COLUMNS = [
     "sinkhole_tls_hits",
     "sinkhole_bytes_received",
     "sinkhole_domains",
+    "probe_mode",
 ] + FEATURE_COLUMNS
 
 # Executed strictly INSIDE the --network none Docker container.
@@ -240,16 +241,65 @@ def _load_manifest(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def _load_done_shas(csv_path: Path) -> Set[str]:
+def _probe_mode_string(with_import: bool, sinkhole: bool) -> str:
+    parts = []
+    if with_import:
+        parts.append("import")
+    if sinkhole:
+        parts.append("sinkhole")
+    return "+".join(parts) if parts else "install"
+
+
+def _row_covers_probes(row: Dict[str, str], with_import: bool, sinkhole: bool) -> bool:
+    mode = (row.get("probe_mode") or "").strip()
+    tokens = {t for t in mode.split("+") if t}
+    if with_import and "import" not in tokens and row.get("import_ran") != "1":
+        return False
+    if sinkhole and "sinkhole" not in tokens:
+        return False
+    return True
+
+
+def _load_done_shas(
+    csv_path: Path,
+    with_import: bool = False,
+    sinkhole: bool = False,
+) -> Set[str]:
+    """Return SHAs that already have a usable capture covering the requested probes."""
     done: Set[str] = set()
     if not csv_path.exists():
         return done
     with open(csv_path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            sha = row.get("sha256", "").strip()
-            if sha:
-                done.add(sha)
+            sha = (row.get("sha256") or "").strip()
+            if not sha:
+                continue
+            try:
+                rc = int(row.get("container_rc") or -1)
+            except ValueError:
+                rc = -1
+            try:
+                log_bytes = int(row.get("log_bytes") or 0)
+            except ValueError:
+                log_bytes = 0
+            # Do not treat missing input (-1), timeout (124), docker error (125), or NO_LOG rows as done
+            if rc in (-1, 124, 125) or log_bytes <= 0:
+                continue
+            if not _row_covers_probes(row, with_import=with_import, sinkhole=sinkhole):
+                continue
+            done.add(sha)
     return done
+
+
+def _is_under_mounted_lexar(path: Path) -> bool:
+    lexar = Path("/Volumes/Lexar")
+    if not lexar.exists() or not lexar.is_mount():
+        return False
+    try:
+        path.resolve().relative_to(lexar.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _append_csv_row(csv_path: Path, row: Dict[str, Any]) -> None:
@@ -439,14 +489,14 @@ def main() -> int:
     args = parser.parse_args()
 
     root = args.data_root.resolve()
-    if not Path("/Volumes/Lexar").exists() or not str(root).startswith("/Volumes/Lexar"):
-        print(f"ERROR: Refusing to run outside /Volumes/Lexar ({root}).", file=sys.stderr)
+    if not _is_under_mounted_lexar(root):
+        print(f"ERROR: Refusing to run outside mounted /Volumes/Lexar ({root}).", file=sys.stderr)
         return 2
 
     csv_path = root / args.out_csv
     logs_root = root / "strace_logs"
     logs_root.mkdir(parents=True, exist_ok=True)
-    done_shas = _load_done_shas(csv_path)
+    done_shas = _load_done_shas(csv_path, with_import=args.with_import, sinkhole=args.sinkhole)
 
     seccomp_path = REPO_ROOT / "sandbox" / "deny.json"
     seccomp_arg = f"seccomp={seccomp_path}" if seccomp_path.exists() else None
@@ -498,6 +548,7 @@ def main() -> int:
             print(f"[{idx}/{len(samples)}] ERR {label} {pkg}: docker rc=125 {run_res.get('stderr', '').strip()}")
             continue
         row = _extract_row(sample, run_dir / "strace.log", run_res)
+        row["probe_mode"] = _probe_mode_string(args.with_import, args.sinkhole)
         _append_csv_row(csv_path, row)
         if not args.keep_logs and run_dir.exists():
             shutil.rmtree(run_dir, ignore_errors=True)

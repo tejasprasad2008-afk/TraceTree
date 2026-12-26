@@ -94,13 +94,13 @@ def test_cli_check_rejects_local_python_file_instead_of_clean(tmp_path: Path, mo
 
 
 def test_unpacked_temp_dotenv_and_id_ecdsa_do_not_false_positive(tmp_path: Path):
-    """Unpacking a package's own tests/.env or example id_ecdsa into /tmp must not fire open_credentials."""
+    """Exclusive creation (O_WRONLY|O_CREAT|O_EXCL, retval>=0) of /tmp test fixtures must not fire open_credentials."""
     log = (
-        '20    18:01:10 openat(AT_FDCWD, "/tmp/pip-install-abc/flask-3.1.3/tests/test_apps/.env", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 3\n'
+        '20    18:01:10 openat(AT_FDCWD, "/tmp/pip-install-abc/flask-3.1.3/tests/test_apps/.env", O_WRONLY|O_CREAT|O_EXCL, 0644) = 3\n'
         '20    18:01:10 openat(AT_FDCWD, "/tmp/pip-install-abc/flask-3.1.3/tests/test_apps/.env", O_RDONLY|O_CLOEXEC) = 3\n'
         '20    18:01:11 openat(AT_FDCWD, "/tmp/tt_work/pygments-2.21.1/tests/examplefiles/asc/id_ecdsa", O_WRONLY|O_CREAT|O_EXCL, 0644) = 4\n'
         '20    18:01:11 openat(AT_FDCWD, "/tmp/tt_work/pygments-2.21.1/tests/examplefiles/asc/id_ecdsa", O_RDONLY|O_CLOEXEC) = 4\n'
-        '20    18:01:12 openat(AT_FDCWD, "/tmp/pip-install-xyz/environs-15.3.1/tests/.env", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 5\n'
+        '20    18:01:12 openat(AT_FDCWD, "/tmp/pip-install-xyz/environs-15.3.1/tests/.env", O_WRONLY|O_CREAT|O_EXCL, 0644) = 5\n'
         '20    18:01:12 openat(AT_FDCWD, "/tmp/pip-install-xyz/environs-15.3.1/tests/.env", O_RDONLY|O_CLOEXEC) = 5\n'
     )
     parsed = _parse_text(tmp_path, log)
@@ -148,3 +148,90 @@ def test_local_dns_classified_as_dns_lookup_not_lateral_movement():
     # Non-DNS private IP lateral movement stays suspicious
     private_ssh = _classify_destination("192.168.1.50", "22")
     assert private_ssh["category"] == "suspicious"
+
+
+def test_fake_retval_in_execve_argv_does_not_suppress_evidence(tmp_path: Path):
+    """Quoted ') = -1' inside argv must not hide a successful execve from writable path."""
+    log = '11    18:01:10 execve("/tmp/payload", ["payload", ") = -1"], 0x1 /* 10 vars */) = 0\n'
+    parsed = _parse_text(tmp_path, log)
+    exec_evts = [e for e in parsed["events"] if e["type"] == "execve"]
+    assert exec_evts and exec_evts[0]["details"]["retval"] == 0
+    verdict = decide(parsed)
+    assert verdict.state == MALICIOUS
+    assert any(e.rule == "exec_writable_path" for e in verdict.evidence)
+
+
+def test_root_pid_stdout_write_does_not_false_positive_as_persistence(tmp_path: Path):
+    """write(1, '/etc/cron.d/example', 19) is stdout data, not a persistence file write."""
+    log = (
+        '10    18:01:10 execve("/usr/local/bin/python3", ["python3", "app.py"], 0x1 /* 2 vars */) = 0\n'
+        '10    18:01:11 write(1, "/etc/cron.d/example", 19) = 19\n'
+    )
+    parsed = _parse_text(tmp_path, log)
+    verdict = decide(parsed)
+    assert verdict.state == CLEAN
+    assert not any(e.rule == "write_persistence" for e in verdict.evidence)
+
+
+def test_root_pid_annotated_persistence_write_still_fires(tmp_path: Path):
+    """write(3</etc/cron.d/evil>, ...) must still trigger write_persistence."""
+    log = (
+        '10    18:01:10 execve("/usr/local/bin/python3", ["python3", "app.py"], 0x1 /* 2 vars */) = 0\n'
+        '10    18:01:11 write(3</etc/cron.d/evil>, "* * * * * root id\\n", 18) = 18\n'
+    )
+    parsed = _parse_text(tmp_path, log)
+    verdict = decide(parsed)
+    assert verdict.state == MALICIOUS
+    assert any(e.rule == "write_persistence" for e in verdict.evidence)
+
+
+def test_rule3_failed_non_excl_and_unlinked_temp_create_do_not_exempt(tmp_path: Path):
+    """Failed create, non-O_EXCL open, or unlinked file must not suppress open_credentials."""
+    # Failed O_EXCL create (-1 EEXIST) followed by read of existing secret
+    p_failed = _parse_text(
+        tmp_path,
+        '20 18:00:00 openat(AT_FDCWD, "/tmp/victim/.env", O_WRONLY|O_CREAT|O_EXCL, 0600) = -1 EEXIST (File exists)\n'
+        '20 18:00:01 openat(AT_FDCWD, "/tmp/victim/.env", O_RDONLY|O_CLOEXEC) = 3\n',
+    )
+    assert any(e.rule == "open_credentials" for e in decide(p_failed).evidence)
+
+    # Non-exclusive O_WRONLY|O_CREAT|O_TRUNC followed by read
+    p_no_excl = _parse_text(
+        tmp_path,
+        '20 18:00:00 openat(AT_FDCWD, "/tmp/victim/.env", O_WRONLY|O_CREAT|O_TRUNC, 0600) = 3\n'
+        '20 18:00:01 openat(AT_FDCWD, "/tmp/victim/.env", O_RDONLY|O_CLOEXEC) = 4\n',
+    )
+    assert any(e.rule == "open_credentials" for e in decide(p_no_excl).evidence)
+
+    # Exclusive create revoked by unlink before subsequent read
+    p_unlinked = _parse_text(
+        tmp_path,
+        '20 18:00:00 openat(AT_FDCWD, "/tmp/victim/.env", O_WRONLY|O_CREAT|O_EXCL, 0600) = 3\n'
+        '20 18:00:01 unlinkat(AT_FDCWD, "/tmp/victim/.env", 0) = 0\n'
+        '20 18:00:02 openat(AT_FDCWD, "/tmp/victim/.env", O_RDONLY|O_CLOEXEC) = 4\n',
+    )
+    assert any(e.rule == "open_credentials" for e in decide(p_unlinked).evidence)
+
+
+def test_install_hook_refreshes_already_installed_shell_hook(tmp_path: Path, monkeypatch):
+    """twig install-hook must overwrite stale installed shell_hook.sh even when already registered."""
+    from hooks import install_hook as ih
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    rc = fake_home / ".zshrc"
+    rc.write_text(f"{ih.MARKER_BEGIN}\nsource old\n{ih.MARKER_END}\n", encoding="utf-8")
+
+    installed_dir = fake_home / ".local" / "share" / "tracetree" / "hooks"
+    installed_dir.mkdir(parents=True)
+    installed_hook = installed_dir / ih.HOOK_FILE
+    installed_hook.write_text("cascade-watch old\n", encoding="utf-8")
+
+    monkeypatch.setattr(ih.Path, "home", lambda: fake_home)
+    monkeypatch.setattr(ih, "_detect_shell_rc", lambda: ("zsh", rc))
+    monkeypatch.setattr(ih, "install_pre_commit_hook", lambda: True)
+
+    assert ih.install_hook(yes=True) is True
+    updated = installed_hook.read_text(encoding="utf-8")
+    assert "twig watch" in updated
+    assert "cascade-watch" not in updated

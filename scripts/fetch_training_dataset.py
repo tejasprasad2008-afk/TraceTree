@@ -19,7 +19,6 @@ import os
 import random
 import re
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -106,11 +105,29 @@ def _append_manifest(path: Path, record: dict) -> None:
 
 
 _ALLOWED_GITHUB_HOSTS = frozenset({"api.github.com", "raw.githubusercontent.com"})
+_ALLOWED_PYPI_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 
 
 def _is_trusted_github_https_url(url: str) -> bool:
     parsed = urlparse(url)
     return parsed.scheme == "https" and (parsed.hostname or "").lower() in _ALLOWED_GITHUB_HOSTS
+
+
+def _is_trusted_pypi_https_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in _ALLOWED_PYPI_HOSTS
+
+
+def _is_under_mounted_lexar(path: Path) -> bool:
+    """Verify /Volumes/Lexar is mounted and path resolves inside it (component-safe)."""
+    lexar = Path("/Volumes/Lexar")
+    if not lexar.exists() or not lexar.is_mount():
+        return False
+    try:
+        path.resolve().relative_to(lexar.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _http_get_bytes(
@@ -180,6 +197,9 @@ def fetch_datadog_pypi_index(timeout: int = 30) -> Tuple[List[Dict[str, str]], S
         git_url = subdir.get("git_url", "")
         if category not in ("malicious_intent", "compromised_lib") or not git_url:
             continue
+        if not _is_trusted_github_https_url(git_url):
+            print(f"WARNING: Skipping untrusted git_url for {category}: {git_url}", file=sys.stderr)
+            continue
         raw_tree = _http_get_bytes(f"{git_url}?recursive=1", timeout=timeout, github_api=True, max_bytes=20 * 1024 * 1024)
         payload = json.loads(raw_tree.decode("utf-8"))
         if payload.get("truncated"):
@@ -218,16 +238,19 @@ def download_malicious_archives(
     compromised_share: float = 0.0,
 ) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    if count <= 0:
+        print("[malicious] Requested count is 0; skipping selection.")
+        return 0
     existing = _load_existing_manifest(manifest_path)
 
+    comp_target = int(round(count * max(0.0, min(0.5, compromised_share)))) if shuffle else count
     if shuffle:
         rng = random.Random(seed)
         mal_intent = [e for e in entries if "malicious_intent" in e["category"]]
         comp_lib = [e for e in entries if "compromised_lib" in e["category"]]
         rng.shuffle(mal_intent)
         rng.shuffle(comp_lib)
-        comp_target = int(round(count * max(0.0, min(0.5, compromised_share))))
-        ordered = comp_lib[: comp_target * 2] + mal_intent + comp_lib[comp_target * 2 :]
+        ordered = comp_lib + mal_intent
     else:
         ordered = sorted(
             entries,
@@ -235,7 +258,11 @@ def download_malicious_archives(
         )
     selected: List[Dict[str, str]] = []
     per_family: Dict[str, int] = {}
+    comp_selected = 0
     for entry in ordered:
+        is_comp = "compromised_lib" in entry["category"]
+        if shuffle and is_comp and comp_selected >= comp_target:
+            continue
         fam = entry["package_name"].lower().replace("_", "-")
         # Collapse DataDog's synthetic campaign clones (e.g. artifact-lab-3-package-*)
         if fam.startswith("artifact-lab-3-package"):
@@ -245,6 +272,8 @@ def download_malicious_archives(
         if per_family.get(fam, 0) >= max_per_family:
             continue
         per_family[fam] = per_family.get(fam, 0) + 1
+        if is_comp:
+            comp_selected += 1
         selected.append(entry)
         if len(selected) >= count:
             break
@@ -303,6 +332,25 @@ def download_malicious_archives(
     return downloaded
 
 
+def _pick_pypi_release_file(metadata: dict, sdist_only: bool) -> Optional[dict]:
+    """Select the newest matching PyPI release artifact from PyPI JSON metadata without running pip."""
+    urls = metadata.get("urls") or []
+    if not isinstance(urls, list):
+        return None
+    wanted_types = ("sdist",) if sdist_only else ("bdist_wheel", "sdist")
+    for ptype in wanted_types:
+        for item in urls:
+            if not isinstance(item, dict) or item.get("yanked"):
+                continue
+            if item.get("packagetype") != ptype:
+                continue
+            filename = str(item.get("filename") or "")
+            url = str(item.get("url") or "")
+            if filename.endswith(_ALLOWED_CLEAN_EXTS) and _is_trusted_pypi_https_url(url):
+                return item
+    return None
+
+
 def download_clean_archives(
     out_dir: Path,
     manifest_path: Path,
@@ -312,8 +360,12 @@ def download_clean_archives(
     delay: float,
     dry_run: bool,
     sdist_only: bool = False,
+    timeout: int = 30,
 ) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    if count <= 0:
+        print("[clean] Requested count is 0; skipping selection.")
+        return 0
     existing = _load_existing_manifest(manifest_path)
 
     # Deduplicate and exclude any name colliding with DataDog malicious list
@@ -331,7 +383,7 @@ def download_clean_archives(
     print(f"[clean] Selected {len(candidates)} benign PyPI packages (deduped vs {len(malicious_names)} malicious names).")
     if dry_run:
         for pkg in candidates[:10]:
-            print(f"  [dry-run] pip download --no-deps {pkg}")
+            print(f"  [dry-run] pypi-json-fetch {'sdist' if sdist_only else 'wheel/sdist'} {pkg}")
         return len(candidates)
 
     downloaded = 0
@@ -341,28 +393,49 @@ def download_clean_archives(
             downloaded += 1
             continue
 
-        before = {p.name for p in out_dir.iterdir() if p.is_file()}
-        cmd = [
-            sys.executable, "-m", "pip", "download",
-            "--no-deps", "--quiet",
-            "--dest", str(out_dir),
-        ]
-        if sdist_only:
-            cmd.extend(["--no-binary", ":all:"])
-        cmd.append(pkg)
+        # Fetch raw archive bytes straight from PyPI JSON API — NEVER invoke host `pip download`
+        # on source archives (avoids running setup.py egg_info on the host, CWE-94).
+        meta_url = f"https://pypi.org/pypi/{quote(pkg, safe='')}/json"
         try:
-            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            after = {p.name for p in out_dir.iterdir() if p.is_file()}
-            new_files = sorted(n for n in (after - before) if n.endswith(_ALLOWED_CLEAN_EXTS))
-            if cp.returncode != 0 or not new_files:
-                print(f"  [{idx}/{len(candidates)}] FAIL {pkg}: {cp.stderr.strip()[:120]}", file=sys.stderr)
+            meta_bytes = _http_get_bytes(meta_url, timeout=timeout, max_bytes=5 * 1024 * 1024)
+            metadata = json.loads(meta_bytes.decode("utf-8"))
+            artifact = _pick_pypi_release_file(metadata, sdist_only=sdist_only)
+            if not artifact:
+                print(f"  [{idx}/{len(candidates)}] FAIL {pkg}: no matching {'sdist' if sdist_only else 'release'} artifact on PyPI", file=sys.stderr)
                 continue
-            local_file = out_dir / new_files[0]
+            filename = _safe_filename(str(artifact["filename"]))
+            if not filename.endswith(_ALLOWED_CLEAN_EXTS):
+                print(f"  [{idx}/{len(candidates)}] FAIL {pkg}: unexpected filename {filename}", file=sys.stderr)
+                continue
+            size_hint = int(artifact.get("size") or 0)
+            if size_hint > max_file_bytes:
+                print(f"  [{idx}/{len(candidates)}] SKIP (too large: {size_hint} B): {pkg}")
+                continue
+            local_file = (out_dir / filename).resolve()
+            if out_dir.resolve() not in local_file.parents:
+                print(f"  [{idx}/{len(candidates)}] SKIP (unsafe path): {pkg}", file=sys.stderr)
+                continue
+
+            if local_file.exists() and local_file.stat().st_size <= max_file_bytes:
+                # Recover archive already saved before a prior crash without re-downloading
+                sha = _sha256_file(local_file)
+                expected_sha = (artifact.get("digests") or {}).get("sha256", "")
+                if expected_sha and sha != expected_sha:
+                    blob = _http_get_bytes(str(artifact["url"]), timeout=timeout, max_bytes=max_file_bytes)
+                    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(local_file), open_flags, 0o644)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(blob)
+                    sha = _sha256_file(local_file)
+            else:
+                blob = _http_get_bytes(str(artifact["url"]), timeout=timeout, max_bytes=max_file_bytes)
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(local_file), open_flags, 0o644)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(blob)
+                sha = _sha256_file(local_file)
+
             size = local_file.stat().st_size
-            if size > max_file_bytes:
-                local_file.unlink(missing_ok=True)
-                print(f"  [{idx}/{len(candidates)}] SKIP (too large: {size} B): {pkg}")
-                continue
             _append_manifest(manifest_path, {
                 "key": pkg,
                 "label": 0,
@@ -371,12 +444,12 @@ def download_clean_archives(
                 "family": pkg.lower().replace("_", "-"),
                 "local_file": str(local_file),
                 "size_bytes": size,
-                "sha256": _sha256_file(local_file),
+                "sha256": sha,
                 "encrypted": False,
             })
             downloaded += 1
             print(f"  [{idx}/{len(candidates)}] SAVED ({size} B): {local_file.name}")
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except (HTTPError, URLError, OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"  [{idx}/{len(candidates)}] FAIL {pkg}: {exc}", file=sys.stderr)
         time.sleep(delay)
     return downloaded
@@ -415,12 +488,13 @@ def main() -> int:
     parser.add_argument("--allow-non-lexar", action="store_true", help="Override safety guard refusing non-Lexar paths.")
     args = parser.parse_args()
 
-    out_dir = args.out_dir.resolve()
-    if not args.allow_non_lexar and not str(out_dir).startswith("/Volumes/Lexar"):
-        print(f"ERROR: Refusing to write raw dataset outside /Volumes/Lexar ({out_dir}).", file=sys.stderr)
+    if args.clean_count < 0 or args.malicious_count < 0:
+        print("ERROR: --clean-count and --malicious-count must be >= 0.", file=sys.stderr)
         return 2
-    if not Path("/Volumes/Lexar").exists() and not args.allow_non_lexar:
-        print("ERROR: /Volumes/Lexar is not mounted.", file=sys.stderr)
+
+    out_dir = args.out_dir.resolve()
+    if not args.allow_non_lexar and not _is_under_mounted_lexar(out_dir):
+        print(f"ERROR: Refusing to write raw dataset outside mounted /Volumes/Lexar ({out_dir}).", file=sys.stderr)
         return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -470,6 +544,7 @@ def main() -> int:
             delay=args.delay,
             dry_run=args.dry_run,
             sdist_only=args.sdist_only,
+            timeout=args.timeout,
         )
 
     print("=" * 60)

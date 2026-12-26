@@ -561,6 +561,9 @@ def run_sandbox(
         log_dir = Path.cwd() / "logs"
         log_dir.mkdir(exist_ok=True)
         log_file_path = log_dir / f"{Path(target).name}_{target_type}_strace.log"
+        stale_sidecar = log_file_path.with_name(f"{log_file_path.stem}_sinkhole.jsonl")
+        if stale_sidecar.exists():
+            stale_sidecar.unlink()
         
         env_vars = os.environ.copy()
         if env:
@@ -697,7 +700,11 @@ for f in /tmp/pkg/*.tgz; do
     fi
 done
 # Prefetch $TARGET + transitive deps into local cache WITHOUT executing any lifecycle scripts
-npm install "$TARGET" --ignore-scripts --no-audit --no-fund --cache /tmp/npm_cache --prefix /tmp/npm_stage > /dev/null 2>&1 || true
+if npm install "$TARGET" --ignore-scripts --no-audit --no-fund --cache /tmp/npm_cache --prefix /tmp/npm_stage > /tmp/npm_prefetch.log 2>&1; then
+    echo "0" > /tmp/npm_prefetch.rc
+else
+    echo "$?" > /tmp/npm_prefetch.rc
+fi
 rm -rf /tmp/npm_stage
 ip link set eth0 down
 
@@ -705,7 +712,11 @@ ip link set eth0 down
 MEM_BEFORE=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
 DISK_BEFORE=$(df /tmp --output=avail | tail -1)
 
-strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --offline --cache /tmp/npm_cache --no-audit --no-fund > /dev/null 2>&1
+if strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log npm install "$TARGET" --offline --cache /tmp/npm_cache --no-audit --no-fund > /tmp/npm_install.log 2>&1; then
+    echo "0" > /tmp/npm_install.rc
+else
+    echo "$?" > /tmp/npm_install.rc
+fi
 
 # Capture post-install resources
 MEM_AFTER=$(grep MemAvailable /proc/meminfo | awk '{print $2}' || echo "0")
@@ -1016,6 +1027,33 @@ strace -f -t -e trace=all -yy -s 1000 -o /tmp/strace.log bash "/samples/$TARGET_
                             resource_data = _json.loads(extracted_f.read().decode("utf-8"))
             except Exception:
                 pass  # Resource data is optional
+
+            if target_type == "npm":
+                pf_rc = ""
+                inst_rc = ""
+                for rc_path, key in (("/tmp/npm_prefetch.rc", "pf"), ("/tmp/npm_install.rc", "inst")):
+                    try:
+                        rc_stream, _ = container.get_archive(rc_path)
+                        with tempfile.NamedTemporaryFile(suffix=".tar", delete=True) as rc_tar:
+                            for chunk in rc_stream:
+                                rc_tar.write(chunk)
+                            rc_tar.seek(0)
+                            with tarfile.open(fileobj=rc_tar, mode="r:*") as tar:
+                                ef = tar.extractfile(tar.getmembers()[0])
+                                if ef:
+                                    val = ef.read().decode("utf-8", errors="replace").strip()
+                                    if key == "pf":
+                                        pf_rc = val
+                                    else:
+                                        inst_rc = val
+                    except Exception:
+                        pass
+                if pf_rc and pf_rc != "0" and inst_rc and inst_rc != "0":
+                    console.print(
+                        f"[bold red]Error:[/] npm prefetch exited {pf_rc} and offline install exited {inst_rc}; "
+                        f"target lifecycle scripts were not executed."
+                    )
+                    return ""
 
             # Retrieve optional zero-egress sinkhole telemetry (saved as sidecar JSONL).
             # Always clear any stale sidecar from an earlier scan of the same target.

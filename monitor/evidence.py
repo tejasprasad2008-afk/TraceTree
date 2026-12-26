@@ -121,6 +121,7 @@ O_RDONLY = 0
 O_WRONLY = 1
 O_RDWR = 2
 O_CREAT = 64
+O_EXCL = 128
 O_TRUNC = 512
 O_APPEND = 1024
 WRITE_FLAGS_MASK = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND
@@ -164,16 +165,30 @@ def _is_write_intent(event: Dict[str, Any]) -> bool:
 
 
 def _is_write_only_create(event: Dict[str, Any]) -> bool:
-    """Return True only when open flags indicate O_WRONLY|O_CREAT (never O_RDONLY or O_RDWR)."""
+    """
+    Return True only when open proves successful exclusive creation of a new file:
+    O_WRONLY|O_CREAT|O_EXCL (never O_RDONLY/O_RDWR) and retval >= 0.
+    """
     details = event.get("details", {})
+    retval = event.get("retval")
+    if retval is None:
+        retval = details.get("retval")
+    if not isinstance(retval, int) or isinstance(retval, bool) or retval < 0:
+        return False
+
     flags_val = details.get("flags")
     if isinstance(flags_val, int):
-        return (flags_val & O_ACCMODE) == O_WRONLY and (flags_val & O_CREAT) != 0
+        return (
+            (flags_val & O_ACCMODE) == O_WRONLY
+            and (flags_val & O_CREAT) != 0
+            and (flags_val & O_EXCL) != 0
+        )
     if isinstance(flags_val, str):
-        return "O_WRONLY" in flags_val and "O_CREAT" in flags_val and "O_RDWR" not in flags_val
+        tokens = {tok.strip() for tok in flags_val.replace("|", ",").split(",") if tok.strip()}
+        return {"O_WRONLY", "O_CREAT", "O_EXCL"}.issubset(tokens) and "O_RDWR" not in tokens
     if isinstance(flags_val, list):
         flag_set = set(flags_val)
-        return "O_WRONLY" in flag_set and "O_CREAT" in flag_set and "O_RDWR" not in flag_set
+        return {"O_WRONLY", "O_CREAT", "O_EXCL"}.issubset(flag_set) and "O_RDWR" not in flag_set
     return False
 
 
@@ -468,6 +483,12 @@ def extract_hard_evidence(parsed_data: Dict[str, Any]) -> List[EvidenceItem]:
                             },
                         )
                     )
+
+        # Revoke temp credential exemption if the path is unlinked or renamed
+        elif evt_type in ("unlink", "unlinkat", "rename", "renameat", "renameat2"):
+            rm_path = _get_target_path(evt)
+            if rm_path:
+                created_temp_creds.discard(os.path.normpath(rm_path))
 
         # Rule 3: open of /etc/shadow, /etc/sudoers, ssh private keys, cloud credential files
         elif evt_type in ("open", "openat", "openat2"):
