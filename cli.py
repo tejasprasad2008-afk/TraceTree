@@ -1750,6 +1750,16 @@ def check(
         target_type = "npm"
     elif ext in (".sh", ".bash") or (target_path.is_file() and not ext):
         target_type = "shell"
+    elif target_path.is_file():
+        console.print(
+            f"[bold red]Error:[/] '{file_or_command}' is a local {ext} file, which "
+            "`cascade-analyze check` does not execute directly in the sandbox yet."
+        )
+        console.print(
+            "[dim]Refusing to fall back to pip (which would falsely report CLEAN). "
+            "Use `cascade-analyze scan <path>` for static YARA/secret checks.[/]"
+        )
+        raise typer.Exit(1)
     else:
         target_type = "pip"
 

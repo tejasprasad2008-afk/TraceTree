@@ -206,6 +206,25 @@ _LINE_RE = re.compile(
 # Matches the return value at the end:  ) = <result>
 # Also captures the trailing part after ") =" for return value extraction.
 _RET_RE = re.compile(r"\)\s*=\s*(-?\d+)\s*$")
+_RET_ANY_RE = re.compile(r"\)\s*=\s*(-?\d+)")
+_OPENAT_FLAGS_RE = re.compile(r',\s*"[^"]+"\s*,\s*([A-Z0-9_|]+)')
+_EXECVE_ARGV_RE = re.compile(r',\s*\[([^\]]*)\]')
+_QUOTED_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def _extract_strace_retval(args_raw: str) -> Optional[int]:
+    """Extract numeric return value from strace args (supports -yy and errno suffixes)."""
+    match = _RET_ANY_RE.search(args_raw)
+    return int(match.group(1)) if match else None
+
+
+def _extract_execve_argv(args_raw: str) -> str:
+    """Extract space-joined argv string from strace execve arguments."""
+    match = _EXECVE_ARGV_RE.search(args_raw)
+    if not match:
+        return ""
+    tokens = _QUOTED_TOKEN_RE.findall(match.group(1))
+    return " ".join(tokens)
 
 
 def _classify_destination(ip: str, port: Optional[str] = None) -> Dict[str, Any]:
@@ -225,9 +244,22 @@ def _classify_destination(ip: str, port: Optional[str] = None) -> Dict[str, Any]
     category = "unknown"
     risk: float = 3.0  # default: unknown network activity gets a moderate score
 
+    # Check port upfront so local/private DNS lookups (e.g. Docker 192.168.65.7:53
+    # or 127.0.0.11:53) are not mislabeled as private-IP lateral movement.
+    try:
+        port_str = port or ""
+        port_num = int(port_str, 16) if port_str.lower().startswith("0x") else int(port_str) if port_str else 0
+    except ValueError:
+        port_num = 0
+
     # Check against suspicious patterns first.
     for pat in SUSPICIOUS_DEST_PATTERNS:
         if pat.match(ip):
+            if port_num == 53 and ip.startswith(("10.", "127.", "172.", "192.168.")):
+                category = "dns_lookup"
+                risk = 4.0
+                notes.append("DNS resolution attempt to local/private resolver (port 53)")
+                break
             category = "suspicious"
             risk = 8.0
             if ip.startswith("169.254"):
@@ -246,13 +278,6 @@ def _classify_destination(ip: str, port: Optional[str] = None) -> Dict[str, Any]
                 risk = 0.0
                 notes.append("Known package registry / CDN endpoint")
                 break
-
-    # Check suspicious ports.
-    try:
-        port_str = port or ""
-        port_num = int(port_str, 16) if port_str.lower().startswith("0x") else int(port_str) if port_str else 0
-    except ValueError:
-        port_num = 0
 
     if port_num in SUSPICIOUS_PORTS:
         if category == "unknown":
@@ -412,6 +437,7 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
 
         # Severity base for this syscall type
         severity = SEVERITY_WEIGHTS.get(syscall, 0.0)
+        prev_event_count = len(syscalls_executed)
 
         # Build common temporal fields for every event
         def _make_event(evt_type: str, target: str, sev: float, details: Dict[str, Any]) -> Dict[str, Any]:
@@ -454,14 +480,13 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
                 proc["command"] = target_bin.split("/")[-1]
 
                 # Check for failure (e.g. -1 ENOEXEC)
-                res_match = _RET_RE.search(args_raw)
-                is_failed = False
-                if res_match and int(res_match.group(1)) < 0:
-                    is_failed = True
+                retval = _extract_strace_retval(args_raw)
+                is_failed = retval is not None and retval < 0
+                argv_str = _extract_execve_argv(args_raw)
 
-                is_benign = _is_benign_binary(target_bin) or is_root_wrapper or is_failed
+                is_benign = _is_benign_binary(target_bin) or is_failed
 
-                if not is_benign and not is_root_wrapper:
+                if not is_benign:
                     severity = max(severity, 7.0)
                     suspicious_flags.append(
                         f"Process {pid} spawned unexpected binary: {target_bin}"
@@ -473,15 +498,24 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
                     # pushing benign scans past the 15.0 hard-block threshold.
                     severity = 0.0
 
-                if not is_root_wrapper:
-                    syscalls_executed.append(_make_event(
-                        "execve",
-                        target_bin,
-                        severity,
-                        {"benign": is_benign, "failed": is_failed},
-                    ))
-                else:
+                if is_root_wrapper and is_benign:
                     severity = 0.0
+
+                exec_details: Dict[str, Any] = {
+                    "benign": is_benign,
+                    "failed": is_failed,
+                }
+                if retval is not None:
+                    exec_details["retval"] = retval
+                if argv_str:
+                    exec_details["argv"] = argv_str
+
+                syscalls_executed.append(_make_event(
+                    "execve",
+                    target_bin,
+                    severity,
+                    exec_details,
+                ))
 
         # ------------------------------------------------------------------ #
         #  connect — where is it trying to reach?
@@ -526,11 +560,20 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
                         f"Sensitive file access ({syscall}): {filepath}"
                     )
 
+                file_details: Dict[str, Any] = {"sensitive": _is_sensitive_path(filepath)}
+                if syscall == "openat":
+                    flags_match = _OPENAT_FLAGS_RE.search(args_raw)
+                    if flags_match:
+                        file_details["flags"] = flags_match.group(1)
+                retval = _extract_strace_retval(args_raw)
+                if retval is not None:
+                    file_details["retval"] = retval
+
                 syscalls_executed.append(_make_event(
                     syscall,
                     filepath,
                     severity,
-                    {"sensitive": _is_sensitive_path(filepath)},
+                    file_details,
                 ))
 
         # ------------------------------------------------------------------ #
@@ -748,14 +791,20 @@ def parse_strace_log(log_path: str) -> Dict[str, Any]:
                     {},
                 ))
 
-        # Filter out remaining events from root_wrapper so they don't pollute logs
-        if is_root_wrapper and syscall not in ("execve", "mmap", "mprotect", "clone", "fork", "vfork"):
+        # Keep security-relevant syscalls even on root_pid (single-process scripts,
+        # persistence writes, credential reads, and outbound connects can run directly
+        # in the first PID). Only suppress noisy housekeeping syscalls for root_pid.
+        if is_root_wrapper and syscall not in (
+            "execve", "connect", "openat", "openat2", "write",
+            "unlink", "unlinkat", "chmod", "mmap", "mprotect",
+            "clone", "fork", "vfork",
+        ):
             # Already handled some above, for others we just pop the last appended event if it was appended
             # Actually, to be safer, we can just intercept them in each branch.
             # But the simplest is to only add severity if not root_wrapper.
             severity = 0.0
-            # Remove from syscalls_executed if it was just added
-            if syscalls_executed and syscalls_executed[-1]["pid"] == pid and syscalls_executed[-1]["sequence_id"] == sequence_id:
+            # Remove only if *this* syscall appended an event (never pop a prior event)
+            if len(syscalls_executed) > prev_event_count:
                 syscalls_executed.pop()
 
         # Update total severity
