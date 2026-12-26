@@ -256,8 +256,8 @@ def stage_preflight(rec: SmokeRecorder) -> None:
 
 
 def stage_cli_surface(rec: SmokeRecorder) -> None:
-    cli_bin = str(REPO_ROOT / "venv" / "bin" / "cascade-analyze")
-    dash_bin = str(REPO_ROOT / "venv" / "bin" / "cascade-dashboard")
+    cli_bin = str(REPO_ROOT / "venv" / "bin" / "twig")
+    dash_bin = str(REPO_ROOT / "venv" / "bin" / "twig")
 
     help_cmds = [
         ("root_help", [cli_bin, "--help"]),
@@ -289,7 +289,7 @@ def stage_cli_surface(rec: SmokeRecorder) -> None:
             rec.add("cli_help", name, "FAIL", time.monotonic() - t0, error=str(exc))
 
     cli_probes = [
-        ("dashboard_check", [dash_bin, "--check"], {0, 1}),
+        ("dashboard_check", [dash_bin, "dashboard", "--check"], {0, 1}),
         ("scan_benign_pkg", [cli_bin, "scan", "test_targets/benign_pkg", "--no-exit-code"], {0}),
         ("scan_malicious_pkg", [cli_bin, "scan", "test_targets/malicious_pkg", "--no-exit-code"], {0}),
         ("scan_adv_mcp", [cli_bin, "scan", "test_targets/adversarial_mcp_server", "--no-exit-code"], {0}),
