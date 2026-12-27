@@ -52,7 +52,10 @@ export function DataTable<T extends Record<string, any>>({
     ? [...rows].sort((a, b) => {
         const av = a[sortKey];
         const bv = b[sortKey];
-        const cmp = String(av ?? "").localeCompare(String(bv ?? ""));
+        const cmp =
+          typeof av === "number" && typeof bv === "number"
+            ? av - bv
+            : String(av ?? "").localeCompare(String(bv ?? ""));
         return sortDir === "asc" ? cmp : -cmp;
       })
     : rows;
