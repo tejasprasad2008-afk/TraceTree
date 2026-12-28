@@ -10,6 +10,7 @@ import os
 import types
 
 import pytest
+import requests
 
 # Resolve repo root so imports work regardless of invocation directory
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -23,7 +24,7 @@ from monitor.analyzers.rf_analyzer import RandomForestAnalyzer
 from monitor.analyzers.legs_analyzer import LegsAnalyzer
 from monitor.analyzers import static_disassembly_analyzer as sda
 from monitor.analyzers.static_disassembly_analyzer import StaticDisassemblyAnalyzer
-from orchestrator.ai_mesh import AIMeshOrchestrator
+from orchestrator.ai_mesh import AIBadResponseError, AIConnectionRefusedError, AIMeshOrchestrator
 
 from monitor.yara import scan_with_yara
 from monitor.parser import parse_strace_log
@@ -318,6 +319,36 @@ class TestLegsAnalyzer:
         finding = self._run(self._inputs(), model="custom-model:1b")
         assert finding.model_version == "custom-model:1b"
 
+    def test_offline_llm_raises_and_reports_no_finding(self, monkeypatch):
+        def refuse(self, *args, **kwargs):
+            raise requests.exceptions.ConnectionError("connection refused")
+
+        monkeypatch.setattr(AIMeshOrchestrator, "_invoke_with_retry", refuse)
+
+        actions = AnalyzerActions(bus=None)
+        with pytest.raises(AIConnectionRefusedError):
+            LegsAnalyzer().analyze("test", self._inputs(), actions)
+        assert actions.findings == []
+
+    def test_empty_llm_response_keeps_the_detection(self, monkeypatch):
+        monkeypatch.setattr(AIMeshOrchestrator, "_invoke_llm", lambda self, prompt: {})
+
+        finding = self._run(self._inputs())
+        assert finding.raw_output["syscall_summary"]["explanation"] == "Deterministic fallback: No LLM response."
+        assert finding.raw_output["fv_description"]["suspected_threat_vector"] == "UNKNOWN"
+        # An empty answer must not clear a matched rule as a false positive.
+        assert finding.verdict == "MALICIOUS"
+        assert finding.confidence == 0.5
+        assert finding.evidence == ["No reasoning provided"]
+
+    def test_null_triage_response_raises(self, monkeypatch):
+        monkeypatch.setattr(AIMeshOrchestrator, "_invoke_llm", lambda self, prompt: None)
+
+        actions = AnalyzerActions(bus=None)
+        with pytest.raises(AIBadResponseError, match="non-dict"):
+            LegsAnalyzer().analyze("test", self._inputs(), actions)
+        assert actions.findings == []
+
 
 # --------------------------------------------------------------------------- #
 # StaticDisassemblyAnalyzer (radare2 / r2pipe faked)
@@ -334,12 +365,16 @@ FAKE_INSNS = [
 
 
 class _FakeR2:
-    def __init__(self, path, commands):
+    def __init__(self, path, commands, replies):
         self.path = path
         self.commands = commands
+        self.replies = replies
 
     def cmd(self, command):
         self.commands.append(command)
+        for prefix, reply in self.replies.items():
+            if command.startswith(prefix):
+                return reply
         if command == "isj":
             return json.dumps(FAKE_SYMBOLS)
         if command.startswith("pdj "):
@@ -351,11 +386,17 @@ class _FakeR2:
 
 
 @pytest.fixture
-def fake_r2(monkeypatch):
+def r2_replies():
+    """Raw r2 output by command prefix, replacing the default answers."""
+    return {}
+
+
+@pytest.fixture
+def fake_r2(monkeypatch, r2_replies):
     """Pretend radare2 is installed and replace r2pipe with a fake module."""
     commands: list[str] = []
     module = types.ModuleType("r2pipe")
-    module.open = lambda path, flags=None: _FakeR2(path, commands)
+    module.open = lambda path, flags=None: _FakeR2(path, commands, r2_replies)
     monkeypatch.setitem(sys.modules, "r2pipe", module)
     monkeypatch.setattr(sda, "_R2_BIN", "/usr/bin/r2")
     return commands
@@ -419,6 +460,41 @@ class TestStaticDisassemblyAnalyzer:
         finding = self._run({"file_path": missing})
         assert finding.tags == ["static", "error"]
         assert finding.evidence == [f"error: file not found: {missing}"]
+
+    def test_bad_disassembly_json_reports_error(self, fake_r2, r2_replies, elf_file):
+        r2_replies["pdj "] = "[{not json"
+        finding = self._run({"file_path": elf_file})
+        assert finding.tags == ["static", "error"]
+        assert finding.evidence[0].startswith("error: pdj parse error:")
+        assert fake_r2.count("quit") == 1
+
+    @pytest.mark.parametrize("symbols", ["[{not json", "[]", ""], ids=["bad-json", "empty-list", "no-output"])
+    def test_unusable_symbol_table_reports_error(self, fake_r2, r2_replies, elf_file, symbols):
+        r2_replies["isj"] = symbols
+        finding = self._run({"file_path": elf_file})
+        assert finding.tags == ["static", "error"]
+        assert finding.evidence == ["error: could not resolve a disassembly offset (no symbols, no YARA offset)"]
+        assert fake_r2 == ["isj", "quit"]  # closed cleanly, nothing disassembled
+
+    def test_file_over_size_limit_is_not_opened(self, fake_r2, elf_file, monkeypatch):
+        size = os.path.getsize(elf_file)
+        monkeypatch.setattr(sda, "MAX_DISASSEMBLY_BYTES", size)
+        assert self._run({"file_path": elf_file}).tags == ["static", "disassembly"]
+
+        fake_r2.clear()
+        monkeypatch.setattr(sda, "MAX_DISASSEMBLY_BYTES", size - 1)
+        finding = self._run({"file_path": elf_file})
+        assert finding.evidence == [f"error: file exceeds disassembly limit of {size - 1} bytes"]
+        assert fake_r2 == []
+
+    def test_size_limit_is_50_mb(self):
+        assert sda.MAX_DISASSEMBLY_BYTES == 50 * 1024 * 1024
+
+    def test_max_insns_is_capped(self, fake_r2, r2_replies, elf_file):
+        r2_replies["pdj "] = json.dumps(FAKE_INSNS * sda.MAX_INSTRUCTIONS)
+        finding = self._run({"file_path": elf_file, "max_insns": 100_000})
+        assert f"pdj {sda.MAX_INSTRUCTIONS} @ 1024" in fake_r2
+        assert len(finding.raw_output["instructions"]) == sda.MAX_INSTRUCTIONS
 
     def test_requires_r2_on_path(self, monkeypatch):
         monkeypatch.setattr(sda, "_R2_BIN", None)
