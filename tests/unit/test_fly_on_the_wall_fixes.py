@@ -8,6 +8,7 @@
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 import pytest
 
@@ -81,8 +82,8 @@ class TestAIAnalyzerMultiProvider:
             provider, config = get_active_provider()
             assert provider == "openrouter"
             assert config["api_key"] == "sk-or-test"
-            # Prefix check, not substring: "openrouter.ai.evil.com" must not pass.
-            assert config["base_url"].startswith("https://openrouter.ai")
+            # Exact host check: "openrouter.ai.evil.com" must not pass.
+            assert urlparse(config["base_url"]).hostname == "openrouter.ai"
 
     def test_get_active_provider_openai(self):
         with patch.dict("os.environ", {
@@ -93,7 +94,7 @@ class TestAIAnalyzerMultiProvider:
             provider, config = get_active_provider()
             assert provider == "openai"
             assert config["api_key"] == "sk-test-123"
-            assert config["base_url"].startswith("https://api.openai.com")
+            assert urlparse(config["base_url"]).hostname == "api.openai.com"
 
     def test_analyze_finding_openrouter_payload(self):
         mock_response = MagicMock()

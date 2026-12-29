@@ -31,7 +31,7 @@ _REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:[
 # ("npm:alias@1", "file:..", "git+https:..", "workspace:*") or whitespace are
 # dropped — detonating the declared name at the registry default is safer than
 # passing an uninstallable spec.
-_VERSION_OK_RE = re.compile(r"^[0-9^~>=<* .|xX\-+A-Za-z0-9._]+$")
+_VERSION_OK_RE = re.compile(r"^[A-Za-z0-9._\-+^~>=<*| ]+$")
 
 
 def _clean_version(value: object) -> str | None:
