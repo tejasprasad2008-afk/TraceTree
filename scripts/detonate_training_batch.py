@@ -181,8 +181,12 @@ try:
         cmd.remove("--break-system-packages")
         cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=35)
 
-    # Optional symmetric import-time probe (catches payloads hidden in __init__.py)
-    if os.environ.get("TT_WITH_IMPORT", "0") == "1" and cp.returncode == 0:
+    # Optional symmetric import-time probe (catches payloads hidden in __init__.py).
+    # NOTE: runs regardless of pip's return code. Malicious setup.py often exits
+    # non-zero, and import-time payloads live in __init__.py, so gating on a clean
+    # install silently skipped most malware. We import from the extracted source
+    # tree directly (PYTHONPATH) so the payload fires even when pip install failed.
+    if os.environ.get("TT_WITH_IMPORT", "0") == "1":
         raw_name = os.environ.get("TT_PKG_NAME", "").strip()
         candidates = []
         if raw_name:
@@ -199,15 +203,43 @@ try:
                         if mod and mod not in candidates:
                             candidates.insert(0, mod)
                 break
-        mod_name = candidates[0] if candidates else ""
-        print(f"TT_IMPORT_NAME={mod_name}", flush=True)
-        if mod_name:
+        # Fallback: discover top-level modules in the extracted source tree so
+        # import-time payloads detonate even when pip could not register metadata.
+        src_dir = ""
+        try:
+            it = pathlib.Path(install_target)
+            src_dir = str(it if it.is_dir() else it.parent)
+        except Exception:
+            src_dir = ""
+        if src_dir:
+            sp = pathlib.Path(src_dir)
+            for initpy in sp.glob("*/__init__.py"):
+                m = initpy.parent.name
+                if m and m not in candidates:
+                    candidates.append(m)
+            for modpy in sp.glob("*.py"):
+                m = modpy.stem
+                if m not in ("setup",) and m not in candidates:
+                    candidates.append(m)
+        candidates = [c for c in dict.fromkeys(candidates) if c]
+        print(f"TT_IMPORT_NAMES={','.join(candidates)}", flush=True)
+        if candidates:
             imp_env = os.environ.copy()
-            imp_env["TT_IMPORT_NAME"] = mod_name
+            imp_env["TT_IMPORT_NAMES"] = ",".join(candidates)
+            if src_dir:
+                imp_env["PYTHONPATH"] = src_dir + os.pathsep + imp_env.get("PYTHONPATH", "")
+            imp_snippet = (
+                "import importlib, os\n"
+                "for n in os.environ.get('TT_IMPORT_NAMES','').split(','):\n"
+                "    n = n.strip()\n"
+                "    if not n:\n        continue\n"
+                "    try:\n        importlib.import_module(n)\n"
+                "    except Exception as e:\n        print('imp_fail', n, type(e).__name__)\n"
+            )
             imp_cmd = [
                 "strace", "-f", "-t", "-e", "trace=all", "-yy", "-s", "1000",
                 "-o", "/out/strace_import.log",
-                "python3", "-c", "import importlib, os; importlib.import_module(os.environ['TT_IMPORT_NAME'])",
+                "python3", "-c", imp_snippet,
             ]
             try:
                 imp_cp = subprocess.run(imp_cmd, env=imp_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)

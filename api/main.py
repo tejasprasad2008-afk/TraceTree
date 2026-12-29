@@ -13,6 +13,7 @@ except ImportError:
     pty = None
     fcntl = None
     _HAS_PTY = False
+import hmac
 import json
 import re
 import select
@@ -59,7 +60,11 @@ else:
     VALID_API_KEYS = set(k.strip() for k in _api_keys_str.split(",") if k.strip())
 
 async def verify_api_key(x_api_key: str = Header(...)):
-    if x_api_key not in VALID_API_KEYS:
+    matched = False
+    for candidate in VALID_API_KEYS:
+        if hmac.compare_digest(x_api_key.encode("utf-8"), candidate.encode("utf-8")):
+            matched = True
+    if not matched:
         raise HTTPException(status_code=401, detail="Invalid API key")
     return x_api_key
 
@@ -124,9 +129,19 @@ _LLM_SETUP_FIELDS = {
 }
 
 
+def _validate_env_token(label: str, value: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise HTTPException(status_code=400, detail=f"Invalid control character in {label}.")
+
+
 def _update_env_file(path: Path, values: Dict[str, str]) -> None:
-    """Update selected values without echoing secrets or replacing unrelated config."""
-    existing = path.read_text() if path.exists() else ""
+    """Update selected .env values safely (no newline injection, mode 0600, no symlink follow)."""
+    for key, value in values.items():
+        if not re.fullmatch(r"[A-Z0-9_]+", key):
+            raise HTTPException(status_code=400, detail="Invalid environment variable name.")
+        _validate_env_token(key, value)
+
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
     lines = existing.splitlines()
     pending = dict(values)
     output: List[str] = []
@@ -137,14 +152,42 @@ def _update_env_file(path: Path, values: Dict[str, str]) -> None:
         else:
             output.append(line)
     output.extend(f"{key}={value}" for key, value in pending.items())
-    path.write_text("\n".join(output).rstrip() + "\n")
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(output).rstrip() + "\n")
+    os.chmod(path, 0o600)
+
+
+def _allowed_ollama_ports() -> set:
+    raw = os.getenv("TRACETREE_ALLOWED_OLLAMA_PORTS", "11434")
+    ports = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ports.add(int(part))
+    return ports or {11434}
 
 
 def _ensure_ollama_model(base_url: str, model: str) -> Dict[str, bool]:
     """Verify, optionally pull, and warm a local Ollama model before saving it."""
     parsed = urlparse(base_url)
-    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+    ):
         raise HTTPException(status_code=400, detail="For safety, Ollama must use a local loopback URL.")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    if port not in _allowed_ollama_ports():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ollama port {port} is not allowed. Configure TRACETREE_ALLOWED_OLLAMA_PORTS to override.",
+        )
 
     try:
         with urlopen(f"{base_url}/api/tags", timeout=5) as response:
@@ -213,9 +256,12 @@ async def configure_llm(request: LLMSetupRequest, api_key: str = Depends(verify_
         raise HTTPException(status_code=400, detail="Choose OpenAI, Anthropic, OpenRouter, or Ollama.")
     if provider != "ollama" and (not request.api_key.strip() or len(request.api_key) > 512):
         raise HTTPException(status_code=400, detail="Enter a valid API key.")
+    _validate_env_token("API key", request.api_key)
     if not request.model.strip() or len(request.model) > 200:
         raise HTTPException(status_code=400, detail="Enter a model name.")
+    _validate_env_token("model", request.model)
     base_url = request.base_url.strip().rstrip("/")
+    _validate_env_token("base URL", base_url)
     if not re.fullmatch(r"https?://[^\s/]+(?:/[^\s]*)?", base_url) or len(base_url) > 300:
         raise HTTPException(status_code=400, detail="Enter a valid HTTP(S) base URL.")
 
@@ -380,8 +426,7 @@ class CommandRequest(BaseModel):
     command: str
 
 _ALLOWED_SUBCOMMANDS = frozenset([
-    "analyze", "mcp", "watch", "check", "dashboard",
-    "install-hook", "uninstall-hook", "train",
+    "analyze", "mcp", "watch", "check", "scan", "diff",
 ])
 
 @app.post("/api/execute", responses={400: {"description": "Bad Request"}})
@@ -407,8 +452,7 @@ async def execute_command(request: CommandRequest, api_key: str = Depends(verify
     # "scan" is a UI alias for "analyze" — cli.py has no scan subcommand
     _SCAN_ALIAS = {"scan": "analyze", "diff": "analyze"}
     _CLI_SHORTHANDS = frozenset(["analyze", "watch", "check", "scan", "mcp", "diff"])
-    if parts[0] in ("python3", "python", "./cli.py", "cascade-analyze",
-                    "cascade-watch", "cascade-check", "cascade-scan", "cascade-mcp"):
+    if parts[0] in ("python3", "python", "./cli.py", "twig"):
         rest = parts[1:]
         if rest and rest[0] in ("cli.py", "./cli.py"):
             rest = rest[1:]
@@ -771,14 +815,23 @@ async def get_signatures(api_key: str = Depends(verify_api_key)):
 class SignaturesUpdate(BaseModel):
     rules: str
 
-@app.post("/api/signatures", responses={400: {"description": "Bad Request"}, 500: {"description": "Internal Server Error"}})
+_MAX_YARA_BYTES = 256 * 1024
+
+
+@app.post("/api/signatures", responses={400: {"description": "Bad Request"}, 413: {"description": "Payload Too Large"}, 500: {"description": "Internal Server Error"}, 503: {"description": "Service Unavailable"}})
 async def update_signatures(request: SignaturesUpdate, api_key: str = Depends(verify_api_key)):
-    """Validate and update YARA signature rules."""
+    """Validate and update YARA signature rules (fails closed if yara is unavailable)."""
+    if len(request.rules.encode("utf-8")) > _MAX_YARA_BYTES:
+        raise HTTPException(status_code=413, detail="YARA rule payload exceeds 256 KiB limit.")
     try:
         import yara
-        yara.compile(source=request.rules)
     except ImportError:
-        pass
+        raise HTTPException(
+            status_code=503,
+            detail="YARA compiler unavailable; refusing unvalidated rule update.",
+        )
+    try:
+        yara.compile(source=request.rules)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"YARA syntax compilation error: {e}")
 
@@ -824,14 +877,15 @@ async def scan_file(
 
     target = pathlib.Path(request.path).expanduser().resolve()
 
-    # Restrict scanning to paths inside the project tree or quarantine dir only.
+    # Restrict scanning strictly to files inside the quarantine directory (never repo root or .env).
     _project_root = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).resolve()
     _quarantine_root = (_project_root / ".tracetree" / "quarantine").resolve()
-    if not (str(target).startswith(str(_project_root) + os.sep)
-            or str(target).startswith(str(_quarantine_root) + os.sep)):
+    try:
+        target.relative_to(_quarantine_root)
+    except ValueError:
         raise HTTPException(
             status_code=400,
-            detail="Path must be inside the TraceTree project directory or quarantine.",
+            detail="Path must be inside the TraceTree quarantine directory (.tracetree/quarantine).",
         )
 
     if not target.exists():

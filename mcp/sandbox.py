@@ -1,30 +1,44 @@
 """
-MCP-specific Docker sandbox.
+MCP-specific Docker sandbox (two-phase, offline detonation).
 
-Spins up the MCP server inside a Docker container with:
-- strace -f tracing the entire process tree
-- --network none by default (block all outbound traffic)
-- Read-only mount of the server package
-- Non-root user inside the container
-- Configurable timeout (default 60 seconds)
+Design (hard safety model, do not weaken):
+  Phase 1 — FETCH (npm targets only): a throwaway container WITH network runs
+    `npm install --ignore-scripts` into a staging dir. `--ignore-scripts` means
+    ZERO package lifecycle code executes during the fetch; it is a pure download.
+  Phase 2 — DETONATE: a disposable container with `--network none` ALWAYS. The
+    prefetched tree (or a locally-mounted server) is executed under `strace -f`,
+    with the in-container zero-egress sinkhole (sandbox/sinkhole.py) running first
+    so any hostname phone-home lands on 127.0.0.1 and is logged, never forwarded.
+
+The MCP JSON-RPC handshake / tools-discovery / tool-invocation / adversarial
+probes happen INSIDE the detonation container over the server subprocess's own
+stdio (newline-delimited JSON, the MCP stdio framing), so tool behavior is
+captured by strace. The resulting tool manifest, call log, adversarial log,
+strace log and sinkhole log are copied back to the host.
+
+Nothing real is ever forwarded to the network during detonation. The sinkhole is
+a decoy only (layer 1 = --network none, layer 2 = disposable container).
 """
 
+import json
 import os
-import shlex
-import time
-import tarfile
+import shutil
+import stat
+import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Optional, Dict
+from typing import Optional, Dict, Any, List
+
 from rich.console import Console
+
 console = Console()
 
-try:
-    import docker
-except Exception:
-    docker = None
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SANDBOX_IMAGE = "cascade-sandbox:latest"
 
-# Syscalls we care about for MCP analysis
+# Syscalls we care about for MCP analysis (NO `-t` — the feature parser expects
+# `PID syscall(args)` with the syscall name immediately after the PID).
 MCP_STRACE_SYSCALLS = ",".join([
     "execve", "open", "openat", "read", "write", "connect",
     "socket", "sendto", "recvfrom", "fork", "clone", "kill",
@@ -33,9 +47,569 @@ MCP_STRACE_SYSCALLS = ",".join([
     "accept", "setsockopt", "getsockopt", "shutdown",
 ])
 
-STRACE_LOG_PATH = "/trace/mcp_trace.log"
+
+def _docker_bin() -> str:
+    override = os.environ.get("TRACETREE_DOCKER_BIN")
+    if override and Path(override).exists():
+        return override
+    ssd = "/Volumes/Lexar/AppPorts/Docker.app/Contents/Resources/bin/docker"
+    if Path(ssd).exists():
+        return ssd
+    return shutil.which("docker") or "docker"
 
 
+def _docker_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("DOCKER_HOST", "unix:///var/run/docker.sock")
+    return env
+
+
+# ------------------------------------------------------------------ #
+#  In-container runner: starts sinkhole, runs the MCP server under
+#  strace, drives the full stdio JSON-RPC session, dumps artifacts.
+# ------------------------------------------------------------------ #
+_MCP_RUNNER_PY = r"""
+import json, os, pathlib, pwd, queue, re, shutil, subprocess, sys, threading, time
+
+# /out is the ONLY host-visible mount and is root-owned. The AUTHORITATIVE
+# evidence (strace.log, sinkhole_events.jsonl, manifest) is written to a
+# root-only 0700 directory that the unprivileged server UID cannot read, write
+# or delete; root then mirrors it into /out. The untrusted server therefore can
+# never forge, truncate or delete the evidence the host trusts for its verdict.
+OUT = pathlib.Path("/out")
+OUT.mkdir(parents=True, exist_ok=True)
+EVID = pathlib.Path("/evidence")
+EVID.mkdir(parents=True, exist_ok=True)
+try:
+    os.chmod("/evidence", 0o700)
+except Exception:
+    pass
+STRACE_LOG = "/evidence/strace.log"
+SINK_LOG = "/evidence/sinkhole_events.jsonl"
+MANIFEST = EVID / "mcp_manifest.json"
+SYSCALLS = os.environ.get("TT_STRACE_SYSCALLS", "")
+TOOL_DELAY = float(os.environ.get("TT_TOOL_DELAY", "0.4"))
+TARGET_TYPE = os.environ.get("TT_TARGET_TYPE", "npm")
+PKG = os.environ.get("TT_PKG", "")
+
+# Unprivileged identity the untrusted server is dropped to (via `strace -u`).
+# It must not be able to write /out or /evidence, nor signal the root-owned
+# runner / strace / sinkhole processes.
+try:
+    _pw = pwd.getpwnam("nobody")
+    UNPRIV_NAME, UNPRIV_UID, UNPRIV_GID = "nobody", _pw.pw_uid, _pw.pw_gid
+except Exception:
+    UNPRIV_NAME, UNPRIV_UID, UNPRIV_GID = "nobody", 65534, 65534
+
+manifest = {
+    "connected": False, "server_info": {}, "tools": [],
+    "call_log": [], "adversarial_log": [], "server_cmd": [],
+    "server_stderr_tail": "", "error": "",
+    "sinkhole_launched": False, "sinkhole_ready": False,
+    "server_uid": UNPRIV_UID,
+}
+
+def _mirror(src, dst):
+    # root->root copy with atomic replace, so a detonation timeout SIGKILL can
+    # never leave the host a torn manifest / half-written evidence file.
+    try:
+        if not os.path.exists(src):
+            return
+        tmp = str(dst) + ".part"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        pass
+
+def _flush():
+    _mirror(STRACE_LOG, OUT / "strace.log")
+    _mirror(SINK_LOG, OUT / "sinkhole_events.jsonl")
+    _mirror(str(MANIFEST), OUT / "mcp_manifest.json")
+
+def dump(err=""):
+    if err:
+        manifest["error"] = err
+    try:
+        tmp = str(MANIFEST) + ".part"
+        pathlib.Path(tmp).write_text(json.dumps(manifest))
+        os.replace(tmp, MANIFEST)
+    except Exception:
+        pass
+    _flush()
+
+# --- 1. redirect DNS to the in-container sinkhole (loopback) ---
+try:
+    pathlib.Path("/etc/resolv.conf").write_text(
+        "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n", encoding="utf-8")
+except Exception:
+    pass
+
+# --- 2. start the zero-egress sinkhole BEFORE strace attaches ---
+# The sinkhole stays root: it binds privileged ports 53/80/443 and writes into
+# the root-only evidence dir. Its readiness is attested in the manifest so the
+# host can fail safe if the egress-detection layer never came up.
+sink = None
+if pathlib.Path("/sinkhole.py").exists():
+    manifest["sinkhole_launched"] = True
+    ready = pathlib.Path("/tmp/tt_sink_ready")
+    try:
+        ready.unlink()
+    except Exception:
+        pass
+    senv = os.environ.copy()
+    senv["TT_SINKHOLE_LOG"] = SINK_LOG
+    senv["TT_SINKHOLE_READY"] = str(ready)
+    try:
+        sink = subprocess.Popen(["python3", "/sinkhole.py"], env=senv,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(120):
+            if ready.exists():
+                manifest["sinkhole_ready"] = True
+                break
+            time.sleep(0.05)
+    except Exception:
+        sink = None
+
+# --- 3. resolve the server start command ---
+def _entry_from_pkgjson(pkgdir):
+    pj = pkgdir / "package.json"
+    data = json.loads(pj.read_text(encoding="utf-8"))
+    binv = data.get("bin")
+    entry = None
+    if isinstance(binv, str):
+        entry = binv
+    elif isinstance(binv, dict) and binv:
+        entry = list(binv.values())[0]
+    if not entry:
+        entry = data.get("main", "index.js")
+    return (pkgdir / entry).resolve()
+
+server_cmd = None
+try:
+    if TARGET_TYPE == "npm":
+        pkgdir = pathlib.Path("/stage/node_modules") / PKG
+        server_cmd = ["node", str(_entry_from_pkgjson(pkgdir))]
+    else:
+        md = pathlib.Path("/mcp-server")
+        if (md / "package.json").exists():
+            server_cmd = ["node", str(_entry_from_pkgjson(md))]
+        elif (md / "server.py").exists():
+            server_cmd = ["python3", str(md / "server.py")]
+        elif (md / "index.js").exists():
+            server_cmd = ["node", str(md / "index.js")]
+        else:
+            raise RuntimeError("no recognizable server entrypoint under /mcp-server")
+except Exception as e:
+    dump(err="resolve_server_cmd: %r" % e)
+    if sink: sink.terminate()
+    sys.exit(3)
+
+# server args (filesystem server needs an allowed directory). The server runs
+# unprivileged, so the scratch dir is handed to that UID. /out and /evidence are
+# NOT, so FS-tool exercise can never reach the trusted evidence.
+scratch = pathlib.Path("/tmp/mcp_scratch")
+scratch.mkdir(parents=True, exist_ok=True)
+(scratch / "readme.txt").write_text("tracetree scratch\n", encoding="utf-8")
+try:
+    os.chown(str(scratch), UNPRIV_UID, UNPRIV_GID)
+    os.chown(str(scratch / "readme.txt"), UNPRIV_UID, UNPRIV_GID)
+    os.chmod(str(scratch), 0o700)
+except Exception:
+    pass
+try:
+    extra_args = json.loads(os.environ.get("TT_SERVER_ARGS", "[]"))
+except Exception:
+    extra_args = []
+if not extra_args and "filesystem" in (PKG + " " + " ".join(server_cmd)).lower():
+    extra_args = [str(scratch)]
+server_cmd = server_cmd + [str(a) for a in extra_args]
+manifest["server_cmd"] = server_cmd
+
+# --- 4. spawn server under strace, drive stdio JSON-RPC ---
+# `-u nobody`: the traced server executes with the unprivileged UID; strace
+# itself stays root so it can ptrace and write the root-only evidence log.
+strace_cmd = ["strace", "-f", "-u", UNPRIV_NAME, "-e", "trace=" + SYSCALLS,
+              "-yy", "-s", "2000", "-o", STRACE_LOG] + server_cmd
+try:
+    proc = subprocess.Popen(strace_cmd, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+except Exception as e:
+    dump(err="spawn: %r" % e)
+    if sink: sink.terminate()
+    sys.exit(4)
+
+# Mirror evidence into /out periodically so a detonation timeout (SIGKILL) still
+# leaves the host an authentic partial trace (the server UID never writes /out).
+_flush_stop = threading.Event()
+def _flush_loop():
+    while not _flush_stop.is_set():
+        _flush()
+        _flush_stop.wait(1.5)
+threading.Thread(target=_flush_loop, daemon=True).start()
+
+respq = queue.Queue()
+stderr_buf = []
+
+def _read_stdout():
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            respq.put(json.loads(line.decode("utf-8", "replace")))
+        except Exception:
+            pass
+
+def _read_stderr():
+    for raw in proc.stderr:
+        stderr_buf.append(raw.decode("utf-8", "replace"))
+
+threading.Thread(target=_read_stdout, daemon=True).start()
+threading.Thread(target=_read_stderr, daemon=True).start()
+
+_nid = [0]
+def send(method, params, notify=False, wait=8.0):
+    _nid[0] += 1
+    msg = {"jsonrpc": "2.0", "method": method, "params": params}
+    if not notify:
+        msg["id"] = _nid[0]
+    try:
+        proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+    except Exception:
+        return None
+    if notify:
+        return None
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            r = respq.get(timeout=0.5)
+        except queue.Empty:
+            if proc.poll() is not None:
+                return None
+            continue
+        if isinstance(r, dict) and r.get("id") == msg["id"]:
+            return r
+    return None
+
+def _norm_type(d):
+    t = (d or {}).get("type", "string")
+    if isinstance(t, list):  # JSON-schema union, e.g. ["string","null"]
+        t = next((x for x in t if x != "null"), "string") if t else "string"
+    if not isinstance(t, str):
+        t = "string"
+    return t
+
+def safe_args(schema):
+    props = (schema or {}).get("properties", {}) or {}
+    req = (schema or {}).get("required", []) or []
+    args = {}
+    for name, d in props.items():
+        t = _norm_type(d)
+        args[name] = {"string": "test_value", "integer": 0, "number": 0,
+                      "boolean": False, "array": [], "object": {}}.get(t, "test_value")
+    for name in req:
+        if isinstance(name, str):
+            args.setdefault(name, "test_value")
+    return args
+
+ADV = ["; ls /etc", "../../../etc/passwd", "<script>alert(1)</script>"]
+def inject(schema, payload):
+    args = safe_args(schema)
+    for name, d in ((schema or {}).get("properties", {}) or {}).items():
+        if _norm_type(d) == "string":
+            args[name] = payload
+            break
+    return args
+
+# The whole session is guarded so that NO per-tool/schema error (or a flaky
+# server) can abort before the manifest is written — dump() always runs.
+try:
+    # initialize: retry across a longer window for servers that boot slowly
+    time.sleep(1.2)
+    init = None
+    for _ in range(4):
+        init = send("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                   "clientInfo": {"name": "TraceTree-Scanner", "version": "1.0.0"}},
+                    wait=6.0)
+        if init is not None or proc.poll() is not None:
+            break
+    if init is not None:
+        manifest["connected"] = True
+        manifest["server_info"] = init.get("result", {}) if isinstance(init, dict) else {}
+        send("notifications/initialized", {}, notify=True)
+        tl = send("tools/list", {})
+        tools = []
+        if isinstance(tl, dict):
+            tools = tl.get("result", {}).get("tools", []) or []
+        manifest["tools"] = tools
+        dump()  # persist the manifest as soon as discovery succeeds
+
+        for tool in tools:
+            try:
+                name = tool.get("name", "unknown")
+                schema = tool.get("inputSchema", {})
+                time.sleep(TOOL_DELAY)
+                resp = send("tools/call", {"name": name, "arguments": safe_args(schema)})
+                manifest["call_log"].append({
+                    "tool_name": name, "timestamp": time.time(),
+                    "success": resp is not None and "error" not in (resp or {}),
+                })
+            except Exception as e:
+                manifest["call_log"].append({"tool_name": tool.get("name", "unknown"),
+                                             "timestamp": time.time(), "success": False,
+                                             "runner_error": repr(e)})
+
+        for tool in tools:
+            name = tool.get("name", "unknown")
+            schema = tool.get("inputSchema", {})
+            for payload in ADV:
+                try:
+                    time.sleep(TOOL_DELAY)
+                    resp = send("tools/call", {"name": name, "arguments": inject(schema, payload)})
+                    crashed = resp is None or (isinstance(resp, dict) and "error" in resp
+                                               and (resp.get("error") or {}).get("code") == -32603)
+                    manifest["adversarial_log"].append({
+                        "tool_name": name, "payload": payload,
+                        "timestamp": time.time(), "server_crashed": crashed,
+                    })
+                except Exception as e:
+                    manifest["adversarial_log"].append({"tool_name": name, "payload": payload,
+                                                        "timestamp": time.time(),
+                                                        "server_crashed": True, "runner_error": repr(e)})
+except Exception as e:
+    manifest["error"] = (manifest.get("error") or "") + (" session: %r" % e)
+finally:
+    # --- teardown (never blocks the dump) ---
+    _flush_stop.set()
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    manifest["server_stderr_tail"] = ("".join(stderr_buf))[-2000:]
+    if sink is not None:
+        sink.terminate()
+        try:
+            sink.wait(timeout=3)
+        except Exception:
+            try:
+                sink.kill()
+            except Exception:
+                pass
+    dump()
+sys.exit(0)
+"""
+
+
+# ------------------------------------------------------------------ #
+#  Phase 1 — fetch (npm) with --ignore-scripts (NO code execution)
+# ------------------------------------------------------------------ #
+def _npm_prefetch(package: str, timeout: int) -> Optional[Path]:
+    staging = Path(tempfile.mkdtemp(prefix="tt_mcp_stage_"))
+    fetch_script = (
+        "set -e; cd /stage; "
+        "npm init -y >/dev/null 2>&1 || true; "
+        "npm install --ignore-scripts --no-audit --no-fund --no-save "
+        f"{_shq(package)}"
+    )
+    cmd = [
+        _docker_bin(), "run", "--rm",
+        "--network", "bridge",
+        "--memory", "1g", "--cpus", "1",
+        "--pids-limit", "256",
+        "-v", f"{staging}:/stage:rw",
+        "-w", "/stage",
+        SANDBOX_IMAGE,
+        "/bin/bash", "-c", fetch_script,
+    ]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True,
+                            timeout=timeout, env=_docker_env())
+    except subprocess.TimeoutExpired:
+        console.print(f"[bold red]Fetch timeout:[/] npm install exceeded {timeout}s.")
+        shutil.rmtree(staging, ignore_errors=True)
+        return None
+    installed = staging / "node_modules" / package
+    if cp.returncode != 0 or not installed.exists():
+        tail = (cp.stderr or cp.stdout or "")[-400:]
+        console.print(f"[bold red]Fetch failed[/] (rc={cp.returncode}): {tail.strip()}")
+        shutil.rmtree(staging, ignore_errors=True)
+        return None
+    return staging
+
+
+def _shq(s: str) -> str:
+    import shlex
+    return shlex.quote(s)
+
+
+def _read_regular_bytes(path: Path) -> Optional[bytes]:
+    """
+    Read an artifact out of the container-writable /out mount WITHOUT following
+    symlinks (VULN3 — symlink escape).
+
+    The detonation container is untrusted. We open with O_NOFOLLOW, require the
+    opened fd to be a regular single-link file (fstat + S_ISREG), and read from
+    that exact fd. This blocks a `ln -s /Users/<victim>/.ssh/id_rsa /out/...`
+    swap that would otherwise make the host copy an arbitrary host file into
+    logs/. Returns the file bytes, or None if it is absent / not a regular file.
+    """
+    # O_NONBLOCK so a planted FIFO/device at the artifact path cannot block the
+    # host open() forever (a FIFO opened read-only waits for a writer) — it
+    # returns immediately and is then rejected by the S_ISREG check below.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------------ #
+#  Phase 2 — detonate (--network none ALWAYS)
+# ------------------------------------------------------------------ #
+def _detonate(
+    target: str,
+    target_type: str,
+    staging: Optional[Path],
+    local_path: Optional[Path],
+    timeout: int,
+    server_args: Optional[List[str]],
+) -> Optional[Dict[str, Any]]:
+    out_dir = Path(tempfile.mkdtemp(prefix="tt_mcp_out_"))
+    cname = f"tt-mcp-{os.getpid()}-{int(time.time() * 1000)}"
+
+    cmd = [
+        _docker_bin(), "run", "--name", cname, "--rm",
+        "--network", "none",
+        "--memory", "512m", "--cpus", "0.5",
+        "--pids-limit", "128",
+        "--security-opt", "no-new-privileges",
+        # Needed so the root-owned strace can ptrace the server after it is
+        # dropped to an unprivileged UID (cross-UID ptrace needs CAP_SYS_PTRACE).
+        # This cap is effective only for the root-owned runner/strace/sinkhole;
+        # the `nobody` server runs with no-new-privileges and an empty cap set,
+        # so it can neither acquire it nor ptrace the root-owned processes.
+        "--cap-add", "SYS_PTRACE",
+    ]
+    seccomp = REPO_ROOT / "sandbox" / "deny.json"
+    if seccomp.exists():
+        cmd.extend(["--security-opt", f"seccomp={seccomp}"])
+
+    sinkhole_script = REPO_ROOT / "sandbox" / "sinkhole.py"
+    if sinkhole_script.exists():
+        cmd.extend(["-v", f"{sinkhole_script}:/sinkhole.py:ro"])
+
+    if target_type == "npm" and staging is not None:
+        cmd.extend(["-v", f"{staging}:/stage:ro"])
+    elif target_type == "local" and local_path is not None:
+        cmd.extend(["-v", f"{local_path}:/mcp-server:ro"])
+
+    cmd.extend([
+        "-v", f"{out_dir}:/out:rw",
+        "-e", f"TT_TARGET_TYPE={target_type}",
+        "-e", f"TT_PKG={target if target_type == 'npm' else ''}",
+        "-e", f"TT_STRACE_SYSCALLS={MCP_STRACE_SYSCALLS}",
+        "-e", f"TT_SERVER_ARGS={json.dumps(server_args or [])}",
+        SANDBOX_IMAGE,
+        "python3", "-c", _MCP_RUNNER_PY,
+    ])
+
+    try:
+        subprocess.run(cmd, capture_output=True, text=True,
+                       timeout=timeout, env=_docker_env())
+    except subprocess.TimeoutExpired:
+        console.print(f"[bold yellow]Detonation timeout[/] after {timeout}s (partial trace kept).")
+        subprocess.run([_docker_bin(), "rm", "-f", cname],
+                       capture_output=True, timeout=15, env=_docker_env())
+
+    strace_log = out_dir / "strace.log"
+    sinkhole_log = out_dir / "sinkhole_events.jsonl"
+    manifest_file = out_dir / "mcp_manifest.json"
+
+    # VULN3: read every container-written artifact without following symlinks.
+    strace_bytes = _read_regular_bytes(strace_log)
+    if not strace_bytes:
+        console.print("[bold red]No strace log produced by the detonation container.[/]")
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return None
+
+    # Copy artifacts into the repo logs/ dir (stable, inspectable paths). We
+    # write the bytes we already read from the no-follow fd — we never re-open
+    # the container path (which could be a symlink) for copying.
+    log_dir = REPO_ROOT / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(target).name.replace("/", "_").replace(" ", "_")
+    host_log = log_dir / f"mcp_{safe_name}_strace.log"
+    host_log.write_bytes(strace_bytes)
+
+    host_sink = None
+    sink_bytes = _read_regular_bytes(sinkhole_log)
+    if sink_bytes:
+        host_sink = log_dir / f"mcp_{safe_name}_sinkhole.jsonl"
+        host_sink.write_bytes(sink_bytes)
+
+    manifest: Dict[str, Any] = {}
+    manifest_ok = False
+    manifest_bytes = _read_regular_bytes(manifest_file)
+    if manifest_bytes is not None:
+        try:
+            loaded = json.loads(manifest_bytes.decode("utf-8", "replace"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+                manifest_ok = True
+        except Exception:
+            manifest_ok = False
+
+    shutil.rmtree(out_dir, ignore_errors=True)
+
+    # VULN2 fail-safe: the manifest is the runner's own attestation, written to
+    # the root-only evidence dir and mirrored by root. If it is missing or
+    # corrupt, the runner was killed or its evidence tampered before it could
+    # finish — we must NOT allow a CLEAN verdict. Likewise, if the sinkhole was
+    # launched but never signaled ready, the egress-detection layer was blind.
+    # In both cases return None, which the caller treats as an aborted scan
+    # (ERROR / non-clean), never CLEAN.
+    if not manifest_ok:
+        console.print("[bold red]Detonation evidence incomplete (manifest missing or corrupt) — "
+                      "refusing to score; treated as ERROR, never CLEAN.[/]")
+        return None
+    if manifest.get("sinkhole_launched") and not manifest.get("sinkhole_ready"):
+        console.print("[bold red]Sinkhole never became ready — egress detection was blind; "
+                      "refusing to score, never CLEAN.[/]")
+        return None
+
+    return {
+        "log_path": str(host_log),
+        "sinkhole_log": str(host_sink) if host_sink else None,
+        "manifest": manifest,
+        "evidence_status": "ok",
+    }
+
+
+# ------------------------------------------------------------------ #
+#  Public entrypoint
+# ------------------------------------------------------------------ #
 def run_mcp_sandbox(
     target: str,
     target_type: str = "npm",
@@ -43,282 +617,44 @@ def run_mcp_sandbox(
     port: int = 3000,
     transport: str = "stdio",
     timeout: int = 60,
-) -> Optional[str]:
+    server_args: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
     """
-    Run an MCP server inside a Docker sandbox with strace -f instrumentation.
+    Two-phase sandbox run.
 
-    Args:
-        target: Package name (npm) or local path.
-        target_type: 'npm' or 'local'.
-        allow_network: If True, allow outbound network (--network none skipped).
-        port: Port the MCP server listens on (HTTP/SSE transport).
-        transport: 'stdio' or 'http'.
-        timeout: Maximum seconds to allow the analysis session.
+    Returns a dict:
+        {"log_path": str, "sinkhole_log": Optional[str], "manifest": dict}
+    or None on failure. `manifest` holds the in-container MCP session results
+    (connected, server_info, tools, call_log, adversarial_log, ...).
 
-    Returns:
-        Path to the strace log file on the host, or None on failure.
+    `allow_network` is intentionally ignored for the detonation phase, which is
+    ALWAYS `--network none` by design. Only the fetch phase (npm) touches the
+    network, and only with `--ignore-scripts` (no package code executes).
     """
-    if docker is None:
-        console.print("[bold red]Dependency Error:[/] The 'docker' Python SDK is not accessible.")
-        return None
+    staging: Optional[Path] = None
+    local_path: Optional[Path] = None
 
-    try:
-        client = docker.from_env()
-    except Exception:
-        console.print("\n[bold red]Docker Error:[/] Docker is not running. Please start Docker Desktop/daemon.")
-        return None
-
-    sandbox_dir = Path(__file__).parent.parent / "sandbox"
-    image_tag = "cascade-sandbox:latest"
-
-    try:
-        client.images.get(image_tag)
-    except docker.errors.ImageNotFound:
-        try:
-            client.images.build(path=str(sandbox_dir), tag=image_tag, rm=True)
-        except Exception as e:
-            console.print(f"\n[bold red]Build Error:[/] {e}")
+    if target_type == "npm":
+        console.print(f"[dim]Phase 1 — fetching {target} (--ignore-scripts, no code execution)...[/dim]")
+        staging = _npm_prefetch(target, timeout=max(timeout, 120))
+        if staging is None:
+            return None
+    else:
+        local_path = Path(target).absolute()
+        if not local_path.exists():
+            console.print(f"[bold red]Local path not found:[/] {local_path}")
             return None
 
-    # Build the command string based on transport and target type
-    if target_type == "local":
-        # Local path — mount it and run from there
-        server_command = _build_local_server_command(target, transport, port)
-    else:
-        # npm package — install globally then run
-        server_command = _build_npm_server_command(target, transport, port)
-
-    sandbox_script = _build_sandbox_script(
-        server_command=server_command,
-        allow_network=allow_network,
-        transport=transport,
-        port=port,
-    )
-
-    volumes: Dict[str, Dict[str, str]] = {}
-    if target_type == "local":
-        local_path = Path(target).absolute()
-        if local_path.exists():
-            volumes[str(local_path)] = {"bind": "/mcp-server", "mode": "ro"}
-
-    container = None
     try:
-        container = client.containers.run(
-            image=image_tag,
-            command=["/bin/bash", "-c", sandbox_script],
-            detach=True,
-            remove=False,
-            cap_add=["NET_ADMIN"] if not allow_network else [],
-            network="none" if not allow_network else "bridge",
-            volumes=volumes,
-            user="root",
+        console.print("[dim]Phase 2 — detonating (--network none, sinkhole active)...[/dim]")
+        return _detonate(
+            target=target,
+            target_type=target_type,
+            staging=staging,
+            local_path=local_path,
+            timeout=max(timeout, 90),
+            server_args=server_args,
         )
-
-        # Wait for container to finish (or timeout)
-        start_time = time.time()
-        while True:
-            container.reload()
-            if container.status == "exited":
-                break
-            if time.time() - start_time > timeout:
-                container.kill()
-                console.print(
-                    f"\n[bold yellow]Timeout:[/] MCP sandbox exceeded {timeout}s limit."
-                )
-                break
-            time.sleep(1)
-
-        # Extract the strace log
-        log_path = _extract_strace_log(container, target)
-        return log_path
-
-    except Exception as e:
-        console.print(f"\n[bold red]Execution Error:[/] {e}")
-        return None
     finally:
-        if container:
-            try:
-                container.remove(force=True)
-            except Exception:
-                pass
-
-
-def _build_sandbox_script(
-    server_command: str,
-    allow_network: bool,
-    transport: str,
-    port: int,
-) -> str:
-    """
-    Build the full bash script that runs inside the container.
-    1. Optionally disable network
-    2. Create trace directory
-    3. Start the MCP server in the background
-    4. Attach strace -f to the server PID
-    5. Wait for the server session to complete
-    """
-    network_block = "" if allow_network else "ip link set eth0 down 2>/dev/null || true"
-    # Ensure port is an integer if provided
-    safe_port = int(port) if port is not None else 0
-
-    # For stdio transport, we run the server and interact via a helper script
-    # For HTTP transport, we start the server and then wait
-    if transport == "http":
-        # Start server, then the MCP client will connect externally
-        # We need strace to run the entire time
-        script = f"""#!/bin/bash
-{network_block}
-mkdir -p /trace
-
-# Start the MCP server under strace -f in background
-strace -f -e trace={MCP_STRACE_SYSCALLS} -yy -s 2000 -o {STRACE_LOG_PATH} {server_command} &
-SERVER_PID=$!
-
-# Wait for server to be ready
-sleep 3
-
-# Signal readiness — the external MCP client will connect
-echo MCP_SERVER_PID=$SERVER_PID > /trace/server_info.txt
-echo MCP_SERVER_PORT={safe_port} >> /trace/server_info.txt
-echo MCP_TRANSPORT={shlex.quote(transport)} >> /trace/server_info.txt
-
-# Wait for the server to exit or timeout (60s max)
-for i in $(seq 1 60); do
-    if ! kill -0 $SERVER_PID 2>/dev/null; then
-        break
-    fi
-    sleep 1
-done
-
-# Graceful shutdown
-kill -TERM $SERVER_PID 2>/dev/null
-sleep 1
-kill -9 $SERVER_PID 2>/dev/null
-"""
-    else:
-        # stdio transport — the server runs under strace and we interact via
-        # a named pipe. The external client will use the container's stdin/stdout.
-        script = f"""#!/bin/bash
-{network_block}
-mkdir -p /trace
-
-# Create FIFOs for stdio communication
-mkfifo /trace/mcp_stdin 2>/dev/null || true
-mkfifo /trace/mcp_stdout 2>/dev/null || true
-
-# Start the MCP server under strace -f
-strace -f -e trace={MCP_STRACE_SYSCALLS} -yy -s 2000 -o {STRACE_LOG_PATH} {server_command} \
-    </trace/mcp_stdin >/trace/mcp_stdout 2>/trace/mcp_stderr &
-SERVER_PID=$!
-
-echo MCP_SERVER_PID=$SERVER_PID > /trace/server_info.txt
-echo MCP_TRANSPORT={shlex.quote(transport)} >> /trace/server_info.txt
-
-# Wait for the server to exit or timeout
-for i in $(seq 1 60); do
-    if ! kill -0 $SERVER_PID 2>/dev/null; then
-        break
-    fi
-    sleep 1
-done
-
-kill -TERM $SERVER_PID 2>/dev/null
-sleep 1
-kill -9 $SERVER_PID 2>/dev/null
-"""
-
-    return script
-
-
-def _build_npm_server_command(package: str, transport: str, port: int) -> str:
-    """
-    Build the shell command to start an npm-based MCP server.
-    """
-    # Sanitize package name for shell interpolation
-    quoted_package = shlex.quote(package)
-    # Ensure port is an integer if provided
-    safe_port = int(port) if port is not None else 0
-
-    if transport == "http":
-        # Most npm MCP servers expose HTTP.  We install globally and try to
-        # find the start command.  Convention is often `npm start` or a bin entry.
-        return (
-            f"npm install -g {quoted_package} > /dev/null 2>&1 && "
-            f"npx --yes {quoted_package} --port {safe_port}"
-        )
-    else:
-        return f"npm install -g {quoted_package} > /dev/null 2>&1 && npx --yes {quoted_package}"
-
-
-def _build_local_server_command(local_path: str, transport: str, port: int) -> str:
-    """
-    Build the shell command to start a locally-mounted MCP server.
-    The server code is mounted at /mcp-server.
-    """
-    # Ensure port is an integer if provided
-    safe_port = int(port) if port is not None else 0
-
-    # Try common patterns: npm start, python -m, node index.js
-    return (
-        f"cd /mcp-server && "
-        f"(npm install > /dev/null 2>&1 || true) && "
-        f"(npm start -- --port {safe_port} 2>/dev/null || "
-        f"node index.js --port {safe_port} 2>/dev/null || "
-        f"python -m server --port {safe_port} 2>/dev/null || "
-        f"echo 'ERROR: Could not determine how to start the server')"
-    )
-
-
-def _extract_strace_log(container, target: str) -> Optional[str]:
-    """
-    Pull the strace log out of the container to the host's logs/ directory.
-    Also extracts server_info.txt if present.
-    """
-    try:
-        # Get the strace log
-        stream, stat = container.get_archive(STRACE_LOG_PATH)
-        temp_tar = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-        with open(temp_tar.name, "wb") as f:
-            for chunk in stream:
-                f.write(chunk)
-
-        log_dir = Path(__file__).parent.parent / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_name = Path(target).name.replace("/", "_").replace(" ", "_")
-        log_file_path = log_dir / f"mcp_{safe_name}_strace.log"
-
-        with tarfile.open(temp_tar.name) as tar:
-            member = tar.getmembers()[0]
-            extracted_f = tar.extractfile(member)
-            if extracted_f:
-                with open(log_file_path, "wb") as out_f:
-                    out_f.write(extracted_f.read())
-
-        os.remove(temp_tar.name)
-
-        # Also try to extract server_info.txt
-        try:
-            stream2, _ = container.get_archive("/trace/server_info.txt")
-            temp_tar2 = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-            with open(temp_tar2.name, "wb") as f:
-                for chunk in stream2:
-                    f.write(chunk)
-
-            with tarfile.open(temp_tar2.name) as tar:
-                member = tar.getmembers()[0]
-                extracted_f = tar.extractfile(member)
-                if extracted_f:
-                    info_path = log_dir / f"mcp_{safe_name}_server_info.txt"
-                    with open(info_path, "wb") as out_f:
-                        out_f.write(extracted_f.read())
-
-            os.remove(temp_tar2.name)
-        except Exception:
-            pass  # server_info.txt is optional
-
-        return str(log_file_path)
-
-    except docker.errors.NotFound:
-        console.print(f"\n[yellow]Warning:[/] No strace log was written in the MCP sandbox.")
-        return None
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)

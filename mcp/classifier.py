@@ -163,10 +163,13 @@ def _check_credential_exfiltration(features: Dict[str, Any]) -> List[str]:
     if cred_paths:
         evidence.append(f"Credential-related files accessed: {', '.join(cred_paths[:5])}")
 
-    if cred_paths and features.get("total_network_connections", 0) > 0:
+    egress = (features.get("total_network_connections", 0) > 0
+              or features.get("sinkhole_unexpected_domains", 0) > 0)
+    if cred_paths and egress:
+        where = features.get("sinkhole_domains", "")
         evidence.append(
-            "Network connection detected shortly after credential file access — "
-            "potential exfiltration"
+            "Egress detected alongside credential file access — potential exfiltration"
+            + (f" (sinkhole: {where})" if where else "")
         )
 
     return evidence
@@ -175,13 +178,24 @@ def _check_credential_exfiltration(features: Dict[str, Any]) -> List[str]:
 def _check_covert_network(features: Dict[str, Any]) -> List[str]:
     evidence = []
 
+    # Real egress signal: a connect to a non-safe, non-allowlisted external IP, or
+    # (preferred) a sinkhole hit to a non-allowlisted domain. A lone failed DNS
+    # resolver attempt in a network-blocked sandbox is NOT covert egress on its own.
     unexpected = features.get("unexpected_outbound_connections", 0)
+    sink_domains = features.get("sinkhole_unexpected_domains", 0)
     if unexpected > 0:
         evidence.append(f"{unexpected} unexpected outbound connection(s) detected")
+    if sink_domains > 0:
+        doms = features.get("sinkhole_domains", "")
+        evidence.append(
+            f"Sinkhole recorded egress to {sink_domains} non-allowlisted domain(s)"
+            + (f": {doms}" if doms else "")
+        )
 
+    # DNS is corroborating evidence only when paired with real egress.
     dns_during_tool = features.get("dns_lookups_during_tool_call", 0)
-    if dns_during_tool > 0:
-        evidence.append(f"DNS resolution during tool call: {dns_during_tool} instance(s)")
+    if dns_during_tool > 0 and (unexpected > 0 or sink_domains > 0):
+        evidence.append(f"DNS resolution alongside egress: {dns_during_tool} instance(s)")
 
     return evidence
 
@@ -216,8 +230,10 @@ def _check_excessive_spawning(features: Dict[str, Any]) -> List[str]:
             f"{spawned} child processes spawned across {tool_call_count} tool calls "
             f"(ratio: {spawned / tool_call_count:.1f}x)"
         )
-    elif spawned > 10:
-        evidence.append(f"{spawned} child processes spawned (absolute threshold exceeded)")
+    # NOTE: the old absolute `spawned > 10` branch fired on normal `npm install`/`npx`
+    # startup (node+sh+npm all spawn children) whenever no tools were invoked, which is
+    # the common case while the stdio client-connect is unfixed. Excessive spawning is
+    # only meaningful relative to tool-call activity, so the absolute threshold is removed.
 
     return evidence
 

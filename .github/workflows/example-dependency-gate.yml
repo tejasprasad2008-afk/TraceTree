@@ -1,0 +1,102 @@
+# Example consumer workflow for the TraceTree dependency gate.
+#
+# On a pull request it:
+#   1. figures out which dependencies were ADDED/CHANGED in this PR (kept
+#      deliberately simple — a git diff of the lockfile/manifest), so only new
+#      risk is detonated rather than the whole dependency tree every time;
+#   2. runs the TraceTree gate on those packages (MALICIOUS => build fails,
+#      NEEDS_REVIEW => warns unless `strict`);
+#   3. uploads the aggregated SARIF to GitHub code scanning.
+#
+# REQUIREMENTS: Docker must be running on the runner (ubuntu-latest has it), and
+# the TraceTree engine (`twig`) + its sandbox image must be available. This
+# example checks out TraceTree and installs it in a venv to stay self-contained.
+
+name: Dependency Gate (TraceTree)
+
+on:
+  pull_request:
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+  security-events: write # required to upload SARIF to code scanning
+
+jobs:
+  tracetree-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need history to diff against the base branch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Install the TraceTree engine. In your own repo, replace this with a
+      # checkout of TraceTree + build of its sandbox image, or `pip install tracetree`.
+      - name: Install TraceTree engine
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          # Build the detonation sandbox image the engine runs packages in.
+          docker build -t cascade-sandbox:latest ./sandbox
+
+      # --- Detect added/changed dependencies (intentionally simple) ----------
+      # Emits specs like "npm:left-pad" / "pypi:requests" for lines ADDED to the
+      # manifest in this PR. Swap in your preferred dep-diff tool if you want
+      # version-aware resolution.
+      - name: Detect changed dependencies
+        id: deps
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base="$BASE_SHA"
+          specs=""
+          # Accept only well-formed package names; a crafted name in a manifest
+          # must never flow unchecked into a later shell/target spec.
+          name_re='^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$'
+          add_from_requirements() {
+            while IFS= read -r line; do
+              name=$(echo "$line" | sed -E 's/^\+//' | sed -E 's/[[:space:]]*([A-Za-z0-9._-]+).*/\1/')
+              if [ -n "$name" ] && printf '%s' "$name" | grep -qE "$name_re"; then
+                specs="$specs pypi:$name"
+              fi
+            done < <(git diff "$base" -- requirements.txt | grep -E '^\+[A-Za-z0-9]' || true)
+          }
+          add_from_package_json() {
+            # Added lines inside dependencies look like:  +    "left-pad": "^1.0.0",
+            while IFS= read -r line; do
+              name=$(echo "$line" | grep -oE '"[^"]+"' | head -1 | tr -d '"')
+              if [ -n "$name" ] && printf '%s' "$name" | grep -qE "$name_re"; then
+                specs="$specs npm:$name"
+              fi
+            done < <(git diff "$base" -- package.json | grep -E '^\+[[:space:]]+"[^"]+":' || true)
+          }
+          [ -f requirements.txt ] && add_from_requirements
+          [ -f package.json ] && add_from_package_json
+          specs=$(echo "$specs" | xargs || true)
+          echo "Changed dependency specs: ${specs:-<none>}"
+          echo "specs=$specs" >> "$GITHUB_OUTPUT"
+
+      - name: Run TraceTree dependency gate
+        id: gate
+        if: steps.deps.outputs.specs != ''
+        uses: ./.github/actions/tracetree-gate
+        with:
+          targets: ${{ steps.deps.outputs.specs }}
+          strict: "false" # set "true" to block NEEDS_REVIEW too
+          sarif-path: "tracetree-gate.sarif"
+
+      - name: Upload SARIF to code scanning
+        if: always() && steps.gate.outputs.sarif != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.gate.outputs.sarif }}
+          category: tracetree-dependency-gate

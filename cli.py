@@ -1282,7 +1282,7 @@ def mcp(
         transient=False,
     ) as progress:
         task = progress.add_task(f"[yellow]Sandboxing MCP server: {target}...", total=None)
-        log_path = run_mcp_sandbox(
+        sandbox_result = run_mcp_sandbox(
             target=target,
             target_type=target_type,
             allow_network=allow_network,
@@ -1290,6 +1290,9 @@ def mcp(
             transport=transport or "stdio",
             timeout=timeout,
         )
+        log_path = sandbox_result.get("log_path") if sandbox_result else None
+        sinkhole_log = sandbox_result.get("sinkhole_log") if sandbox_result else None
+        manifest = (sandbox_result.get("manifest") if sandbox_result else None) or {}
         if log_path and Path(log_path).exists():
             progress.update(task, description=f"[bold green]✔[/] [dim]Sandbox complete: {Path(log_path).name}[/]")
         else:
@@ -1322,37 +1325,30 @@ def mcp(
     except Exception:
         pass
 
-    # Step 4 — MCP client simulation (connect, discover tools, invoke, probe)
+    # Step 4 — MCP client results (handshake/discovery/invocation happened IN-CONTAINER)
     console.print("\n")
-    console.print(Panel("[bold magenta]Simulating MCP Client — Handshake, Tool Discovery & Invocation[/]", border_style="magenta", expand=False))
+    console.print(Panel("[bold magenta]In-Container MCP Session — Handshake, Tool Discovery & Invocation[/]", border_style="magenta", expand=False))
 
-    mcp_client = MCPClient(
-        transport=transport,
-        port=port,
-        tool_delay=tool_delay,
-    )
+    connected = bool(manifest.get("connected"))
+    tools = manifest.get("tools", []) or []
+    call_log = manifest.get("call_log", []) or []
+    adversarial_log = manifest.get("adversarial_log", []) or []
 
-    # Attempt connection and tool discovery
-    connected = mcp_client.connect()
     if connected:
-        tools = mcp_client.discover_tools()
-        console.print(f"[bold green]✔[/] Discovered [bold]{len(tools)}[/] tool(s)")
-
-        # Invoke all tools with safe synthetic arguments
-        console.print("[cyan]Invoking tools with safe synthetic arguments...[/]")
-        mcp_client.invoke_all_tools()
-        console.print(f"[bold green]✔[/] Invoked [bold]{len(mcp_client.call_log)}[/] tool call(s)")
-
-        # Run adversarial probes
-        console.print("[yellow]Running adversarial injection probes...[/]")
-        mcp_client.run_adversarial_probes()
-        console.print(f"[bold green]✔[/] Sent [bold]{len(mcp_client.adversarial_log)}[/] adversarial probe(s)")
+        console.print(f"[bold green]✔[/] Handshake OK — discovered [bold]{len(tools)}[/] tool(s)")
+        console.print(f"[bold green]✔[/] Invoked [bold]{len(call_log)}[/] tool call(s), "
+                       f"sent [bold]{len(adversarial_log)}[/] adversarial probe(s)")
     else:
-        console.print("[bold yellow]⚠ Could not connect to MCP server (expected in stdio sandbox mode). "
-                       "Analysis based on strace trace only.[/]")
-        tools = []
+        err = manifest.get("error") or manifest.get("server_stderr_tail", "")
+        console.print("[bold yellow]⚠ In-container MCP handshake did not complete. "
+                       "Analysis based on strace + sinkhole trace.[/]")
+        if err:
+            console.print(f"[dim]server note: {str(err)[:200]}[/dim]")
 
-    mcp_client.close()
+    # Static prompt-injection scan over the discovered tool manifest (host-side, no exec).
+    pi_scanner = MCPClient()
+    pi_scanner._scan_tool_manifests(tools)
+    prompt_injection_findings = pi_scanner.prompt_injection_findings
 
     # Step 5 — Extract MCP-specific features
     console.print("\n")
@@ -1362,12 +1358,19 @@ def mcp(
     if server_type:
         console.print(f"[dim]Detected server type: [bold]{server_type}[/][/dim]")
 
+    from mcp.features import merge_sinkhole_features
+
     features = extract_mcp_features(
         log_path=log_path,
-        call_log=mcp_client.call_log,
-        adversarial_log=mcp_client.adversarial_log,
+        call_log=call_log,
+        adversarial_log=adversarial_log,
         server_type=server_type,
     )
+    # Merge the in-container sinkhole egress signal (decisive covert-egress feature).
+    features = merge_sinkhole_features(features, sinkhole_log)
+    if features.get("sinkhole_unexpected_domains", 0) > 0:
+        console.print(f"[bold red]✖ Sinkhole caught phone-home to non-allowlisted domain(s): "
+                       f"{features.get('sinkhole_domains')}[/]")
 
     # Step 6 — Classify threats
     console.print("\n")
@@ -1375,13 +1378,25 @@ def mcp(
 
     threats = classify_mcp_threats(
         features=features,
-        prompt_injection_findings=mcp_client.prompt_injection_findings,
-        adversarial_log=mcp_client.adversarial_log,
+        prompt_injection_findings=prompt_injection_findings,
+        adversarial_log=adversarial_log,
         server_type=server_type,
     )
     risk_score = compute_risk_score(threats)
 
     baseline_comparison = features.get("baseline_comparison", {})
+
+    # --- Rules-first verdict (demote the artifact RandomForest) -------------------
+    # The 10-feature RF (detect_anomaly) is a dataset-source artifact on the npm/MCP
+    # workload (it learned "high syscall counts == malware" from pip-install sdists),
+    # so it must NOT drive the verdict. The rule classifier — above all the sinkhole
+    # covert-egress signal — is decisive. The RF is kept only as an advisory note that
+    # can never, on its own, flip a rules-CLEAN server to malicious.
+    rules_malicious = risk_score in ("high", "critical")
+    if is_malicious and not rules_malicious:
+        console.print("[dim]Note: legacy ML flagged activity, but rules are clean — "
+                      "ML is advisory only on the npm/MCP path and does not drive the verdict.[/dim]")
+    verdict_is_malicious = rules_malicious
 
     # Step 7 — Generate report
     console.print("\n")
@@ -1391,17 +1406,24 @@ def mcp(
         tools=tools,
         features=features,
         threats=threats,
-        prompt_injection_findings=mcp_client.prompt_injection_findings,
-        adversarial_log=mcp_client.adversarial_log,
+        prompt_injection_findings=prompt_injection_findings,
+        adversarial_log=adversarial_log,
         risk_score=risk_score,
         baseline_comparison=baseline_comparison,
-        is_malicious=is_malicious,
+        is_malicious=verdict_is_malicious,
         ml_confidence=ml_confidence,
         output_format=output,
     )
 
     if output == "json" and report_output:
         console.print(report_output)
+
+    # 3-state verdict exit code: CLEAN=0, MALICIOUS=1, NEEDS_REVIEW=2 (rules-first).
+    if risk_score in ("high", "critical"):
+        raise typer.Exit(1)
+    if risk_score == "medium":
+        raise typer.Exit(2)
+    raise typer.Exit(0)
 
 
 # ------------------------------------------------------------------ #
