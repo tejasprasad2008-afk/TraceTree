@@ -1289,6 +1289,7 @@ def mcp(
             port=port,
             transport=transport or "stdio",
             timeout=timeout,
+            tool_delay=tool_delay,
         )
         log_path = sandbox_result.get("log_path") if sandbox_result else None
         sinkhole_log = sandbox_result.get("sinkhole_log") if sandbox_result else None
@@ -1410,7 +1411,10 @@ def mcp(
         adversarial_log=adversarial_log,
         risk_score=risk_score,
         baseline_comparison=baseline_comparison,
-        is_malicious=verdict_is_malicious,
+        # ml_* fields must reflect the model's ACTUAL advisory output, not the
+        # rules verdict — otherwise the report shows an "ML verdict" the model
+        # never produced. The rules result (risk_score) still drives exit status.
+        is_malicious=is_malicious,
         ml_confidence=ml_confidence,
         output_format=output,
     )

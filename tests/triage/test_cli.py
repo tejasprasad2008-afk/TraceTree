@@ -42,6 +42,24 @@ def test_cli_collects_fetch_errors(tmp_path, npm_doc):
     assert payload["scanned"] == 2
 
 
+def test_cli_bad_shape_does_not_abort_batch(tmp_path, npm_doc):
+    # One package returns a malformed (list) body; the batch must still rank
+    # the good one and record the bad one under errors (finding 5088989235).
+    routes = {
+        "https://registry.npmjs.org/axois": FakeResponse(200, npm_doc),
+        "https://api.npmjs.org/downloads/point/last-week/axois":
+            FakeResponse(200, {"downloads": 4200}),
+        "https://registry.npmjs.org/weird": FakeResponse(200, []),
+    }
+    out = tmp_path / "c.json"
+    rc = _client(routes)
+    code = run(["--packages", "weird,axois", "--out", str(out)], client=rc)
+    assert code == 0
+    payload = json.loads(out.read_text())
+    assert payload["candidates"][0]["name"] == "axois"
+    assert any("weird" in e for e in payload["errors"])
+
+
 def test_cli_no_packages_errors():
     assert run(["--registry", "npm", "--packages", ""]) == 2
 
@@ -60,7 +78,7 @@ def test_cli_pypi_flag(tmp_path, pypi_doc):
     payload = json.loads(out.read_text())
     assert payload["registry"] == "pypi"
     cand = payload["candidates"][0]
-    assert cand["detonate_cmd"] == "twig analyze colorpick --type pip"
+    assert cand["detonate_cmd"] == "twig analyze colorpick==0.0.1 --type pip"
 
 
 def test_cli_packages_file(tmp_path, npm_doc):

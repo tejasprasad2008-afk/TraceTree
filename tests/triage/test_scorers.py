@@ -145,3 +145,10 @@ def test_typosquat_silent_short_name(make_meta):
 def test_typosquat_silent_distinct_name(make_meta):
     m = make_meta(name="my-unique-internal-tool", registry=REGISTRY_NPM)
     assert not scorers.score_typosquat(m).hit
+
+
+def test_typosquat_pypi_separator_equivalence(make_meta):
+    # PEP 503: python_dateutil == python-dateutil, so NOT a typosquat.
+    m = make_meta(name="python_dateutil", registry=REGISTRY_PYPI)
+    sig = scorers.score_typosquat(m)
+    assert not sig.hit and "not a squat" in sig.reason

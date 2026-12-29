@@ -62,7 +62,8 @@ def test_candidate_to_dict_handoff_shape(make_meta):
     assert d["name"] == "axois"
     assert d["registry"] == "npm"
     assert d["detonate_type"] == "npm"
-    assert d["detonate_cmd"] == "twig analyze axois --type npm"
+    # version-pinned target (finding 5088989250)
+    assert d["detonate_cmd"] == "twig analyze axois@1.0.0 --type npm"
     assert isinstance(d["first_published"], str)
 
 
@@ -72,7 +73,13 @@ def test_pypi_detonate_type_maps_to_pip(make_meta):
                   first_published=days_ago(900), num_versions=9)
     d = score_package(m).to_dict()
     assert d["detonate_type"] == "pip"
-    assert d["detonate_cmd"] == "twig analyze reqeusts --type pip"
+    assert d["detonate_cmd"] == "twig analyze reqeusts==1.0.0 --type pip"
+
+
+def test_detonate_cmd_unversioned_falls_back_to_bare_name(make_meta):
+    m = make_meta(name="axois", version="", first_published=days_ago(900),
+                  num_versions=9)
+    assert score_package(m).detonate_cmd == "twig analyze axois --type npm"
 
 
 def test_score_and_rank_batch(make_meta):

@@ -34,7 +34,11 @@ inputs:
     required: false
     default: "false"
   allow-network:
-    description: "Allow outbound network from the sandbox during detonation."
+    description: >-
+      COMPATIBILITY ONLY / NO EFFECT. The detonation phase is ALWAYS
+      network-isolated (`--network none`) by design; the engine intentionally
+      ignores this flag for detonation. Kept so existing callers don't break.
+      It does NOT enable sandbox egress.
     required: false
     default: "false"
   timeout:
@@ -42,7 +46,12 @@ inputs:
     required: false
     default: "120"
   registry:
-    description: "npm registry URL for package fetch (sets NPM_CONFIG_REGISTRY)."
+    description: >-
+      npm registry URL. Sets NPM_CONFIG_REGISTRY on the host. NOTE: the engine's
+      fetch runs `npm install` inside a Docker container that does not currently
+      forward this env, so a custom registry is only honored once the engine
+      (mcp/sandbox.py `_npm_prefetch`) passes it into the container. Host-level
+      tooling honors it today; in-container fetch does not.
     required: false
     default: ""
   sarif-path:

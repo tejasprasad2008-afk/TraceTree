@@ -85,7 +85,10 @@ def test_t3_execute_blocks_host_mutating_subcommands():
         assert excinfo.value.status_code == 400
 
 
-def test_t4_ensure_ollama_model_blocks_non_ollama_loopback_port():
+def test_t4_ensure_ollama_model_blocks_non_ollama_loopback_port(monkeypatch):
+    # Pin the allowlist so the rejection branch is deterministic regardless of
+    # any TRACETREE_ALLOWED_OLLAMA_PORTS set in the host environment.
+    monkeypatch.setenv("TRACETREE_ALLOWED_OLLAMA_PORTS", "11434")
     with pytest.raises(api.main.HTTPException) as excinfo:
         api.main._ensure_ollama_model("http://127.0.0.1:6379", "llama3")
     assert excinfo.value.status_code == 400

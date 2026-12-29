@@ -70,7 +70,7 @@ analyst receipt:
         "published 9d ago with only 1 version(s) but 4200 downloads/week ..."
       ],
       "detonate_type": "npm",
-      "detonate_cmd": "twig analyze axois --type npm"
+      "detonate_cmd": "twig analyze axois@1.0.2 --type npm"
     }
   ],
   "errors": []
@@ -78,20 +78,24 @@ analyst receipt:
 ```
 
 **The engine needs only `name` + `registry` + `version`.** Mapping to a
-detonation command:
+detonation command (the target is version-pinned when a version is known):
 
 | triage `registry` | engine `--type` | command |
 |-------------------|-----------------|---------|
-| `npm`  | `npm` | `twig analyze <name> --type npm` |
-| `pypi` | `pip` | `twig analyze <name> --type pip` |
+| `npm`  | `npm` | `twig analyze <name>@<version> --type npm` |
+| `pypi` | `pip` | `twig analyze <name>==<version> --type pip` |
 
 `detonate_type` and `detonate_cmd` are precomputed convenience fields carrying
 exactly this mapping. For an npm package that is specifically an **MCP
 server**, prefer the MCP path instead: `twig mcp --npm <name>`.
 
-A consumer typically iterates `candidates` top-down, runs `detonate_cmd`, and
-reads the engine's 3-state exit code (CLEAN=0 / MALICIOUS=1 / NEEDS_REVIEW=2)
-plus its JSON/SARIF receipt.
+A consumer iterates `candidates` top-down and runs `detonate_cmd`. **Read the
+verdict from the engine's JSON/SARIF receipt, not from the exit code**: on the
+default `strace` engine `twig analyze` does not map the verdict onto its exit
+status, so a MALICIOUS analysis can still exit 0. A verdict-bearing exit code
+(CLEAN=0 / MALICIOUS=1 / NEEDS_REVIEW=2) is produced only by `twig mcp`, or by
+`twig analyze --engine ebpf --non-interactive`; otherwise parse the receipt's
+`verdict` field.
 
 ## Guarantees
 

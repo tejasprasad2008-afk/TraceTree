@@ -1,6 +1,9 @@
 """Offline tests for the fetchers: normalization + mocked HTTP + cache."""
 from __future__ import annotations
 
+import os
+import stat
+
 import pytest
 
 from tests.triage.conftest import FakeResponse, FakeSession
@@ -37,8 +40,9 @@ def test_normalize_pypi(pypi_doc):
     m = normalize_pypi(pypi_doc, downloads=100)
     assert m.name == "colorpick"
     assert m.registry == "pypi"
-    # requires_dist names extracted, versions/extras stripped.
-    assert m.dependencies == ["click", "requests"]
+    # requires_dist names extracted; versions stripped and extra-gated
+    # optional deps (``click ; extra == 'dev'``) excluded as non-runtime.
+    assert m.dependencies == ["requests"]
     assert m.num_versions == 1
     assert m.first_published is not None
     # keywords parsed from comma string
@@ -107,6 +111,68 @@ def test_generic_user_agent_no_personal_data():
 
 
 # --- cache ------------------------------------------------------------------
+
+# --- bad-shape responses (finding 5088989235) ------------------------------
+
+@pytest.mark.parametrize("bad", [[], "nope", 42, None])
+def test_normalize_npm_rejects_non_dict(bad):
+    with pytest.raises(FetchError):
+        normalize_npm(bad)
+
+
+@pytest.mark.parametrize("bad", [[], "nope", {"info": []}, {}])
+def test_normalize_pypi_rejects_bad_shape(bad):
+    with pytest.raises(FetchError):
+        normalize_pypi(bad)
+
+
+def test_bad_shape_surfaces_as_fetcherror_not_attributeerror(npm_doc):
+    # A list response must raise FetchError (which the CLI catches), never an
+    # AttributeError that would abort the whole batch.
+    routes = {"https://registry.npmjs.org/weird": FakeResponse(200, [])}
+    client = _client(routes)
+    with pytest.raises(FetchError):
+        fetch_meta("weird", "npm", client)
+
+
+# --- cache hardening (finding 5088989220) -----------------------------------
+
+def test_cache_dir_is_private_and_owned(tmp_path):
+    target = tmp_path / "cache"
+    rc = RegistryClient(cache_dir=target)
+    assert rc.cache_dir is not None
+    mode = stat.S_IMODE(os.lstat(rc.cache_dir).st_mode)
+    assert mode & 0o077 == 0  # no group/other access
+
+
+def test_cache_disabled_when_dir_world_accessible(tmp_path):
+    # Simulate a pre-created, loosened dir owned by us but mode 0777 that we
+    # (test) force to stay loose by making chmod a no-op is hard; instead point
+    # at a symlink, which must be rejected outright.
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    rc = RegistryClient(cache_dir=link)
+    assert rc.cache_dir is None  # symlinked cache dir refused
+
+
+def test_cache_write_rejects_symlink_target(tmp_path, npm_doc):
+    routes = {"https://registry.npmjs.org/axois": FakeResponse(200, npm_doc)}
+    session = FakeSession(routes)
+    rc = RegistryClient(session=session, cache_dir=tmp_path / "c")
+    assert rc.cache_dir is not None
+    url = "https://registry.npmjs.org/axois"
+    cache_file = rc._cache_path(url)
+    # Plant a symlink where the cache file would go, pointing at a victim.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    cache_file.symlink_to(victim)
+    rc._write_cache(url, {"x": 1})
+    # os.replace removed the symlink and wrote a real file; victim untouched.
+    assert victim.read_text() == "precious"
+    assert not cache_file.is_symlink()
+
 
 def test_cache_round_trip(tmp_path, npm_doc):
     routes = {"https://registry.npmjs.org/axois": FakeResponse(200, npm_doc)}

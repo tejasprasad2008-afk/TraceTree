@@ -111,9 +111,24 @@ class Candidate:
         return _ENGINE_TYPE.get(self.registry, self.registry)
 
     @property
+    def detonate_target(self) -> str:
+        """Version-pinned target spec so the engine detonates *this* release.
+
+        npm uses ``name@version``, PyPI uses ``name==version``. Falls back to
+        the bare name when no version is known (so the command stays valid).
+        """
+        if not self.version:
+            return self.name
+        if self.registry == REGISTRY_NPM:
+            return f"{self.name}@{self.version}"
+        if self.registry == REGISTRY_PYPI:
+            return f"{self.name}=={self.version}"
+        return self.name
+
+    @property
     def detonate_cmd(self) -> str:
         """A ready-to-run detonation command for the engine."""
-        return f"twig analyze {self.name} --type {self.detonate_type}"
+        return f"twig analyze {self.detonate_target} --type {self.detonate_type}"
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-serializable form, in the exact shape the engine consumes."""

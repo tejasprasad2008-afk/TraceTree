@@ -71,18 +71,29 @@ class TestAIAnalyzerMultiProvider:
         assert "ollama" in AI_PROVIDERS
 
     def test_get_active_provider_openrouter(self):
-        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-test"}):
+        # Set the base URL explicitly so a host-set OPENROUTER_BASE_URL can't leak
+        # into the assertion (patch.dict merges, it does not clear).
+        with patch.dict("os.environ", {
+            "LLM_PROVIDER": "openrouter",
+            "OPENROUTER_API_KEY": "sk-or-test",
+            "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
+        }):
             provider, config = get_active_provider()
             assert provider == "openrouter"
             assert config["api_key"] == "sk-or-test"
-            assert "openrouter.ai" in config["base_url"]
+            # Prefix check, not substring: "openrouter.ai.evil.com" must not pass.
+            assert config["base_url"].startswith("https://openrouter.ai")
 
     def test_get_active_provider_openai(self):
-        with patch.dict("os.environ", {"LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test-123"}):
+        with patch.dict("os.environ", {
+            "LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test-123",
+            "OPENAI_BASE_URL": "https://api.openai.com/v1",
+        }):
             provider, config = get_active_provider()
             assert provider == "openai"
             assert config["api_key"] == "sk-test-123"
-            assert "api.openai.com" in config["base_url"]
+            assert config["base_url"].startswith("https://api.openai.com")
 
     def test_analyze_finding_openrouter_payload(self):
         mock_response = MagicMock()

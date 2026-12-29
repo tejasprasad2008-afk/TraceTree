@@ -312,10 +312,13 @@ def extract_mcp_features(
                 # Sensitivity uses the same logic as the analyze path (credential files,
                 # /proc/self/environ, ssh/aws keys, etc.) — NOT a broad "/proc/" or
                 # "/home/" prefix, which flagged every Node startup read.
-                # Package-manager config read during its own install is benign noise.
-                if _is_install_internal(filepath):
-                    continue
+                # Sensitivity is checked FIRST: the package-manager install-noise
+                # exemption must never discard a sensitive read (e.g. /root/.npmrc,
+                # /root/.npm/cache/.env). Install noise is suppressed only when the
+                # path is not itself sensitive.
                 is_sensitive = _utils_is_sensitive_path(filepath)
+                if not is_sensitive and _is_install_internal(filepath):
+                    continue
                 # In-scope = mounted project, global node_modules, runtime libs, temp.
                 in_scope = filepath.startswith(working_dir) or any(
                     filepath.startswith(p) for p in _IN_SCOPE_PREFIXES

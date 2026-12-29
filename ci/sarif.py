@@ -135,6 +135,11 @@ def build_run(result: TargetResult) -> Dict[str, Any]:
                 "rules": rules,
             }
         },
+        # Every run shares the driver name "TraceTree"; without a distinct
+        # automationDetails.id GitHub code-scanning rejects same-tool+category
+        # runs and the whole upload is lost.  The trailing slash keeps a scoped
+        # npm name ("@scope/pkg") from being read as id/category segments.
+        "automationDetails": {"id": f"tracetree/{result.ecosystem}/{result.target}/"},
         "properties": {
             "target": result.spec,
             "verdict": result.verdict.value,

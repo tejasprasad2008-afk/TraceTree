@@ -64,6 +64,41 @@ def _docker_env() -> Dict[str, str]:
     return env
 
 
+def _ensure_image() -> bool:
+    """
+    Ensure the detonation image exists, building it (one-time) when missing.
+
+    The sandbox Dockerfile has no COPY/ADD, so the build context is simply its
+    own directory. Returns True when the image is present/built, else False.
+    """
+    bin_ = _docker_bin()
+    env = _docker_env()
+    try:
+        q = subprocess.run([bin_, "images", "-q", SANDBOX_IMAGE],
+                           capture_output=True, text=True, timeout=30, env=env)
+        if q.returncode == 0 and q.stdout.strip():
+            return True
+    except Exception:
+        pass
+    dockerfile = REPO_ROOT / "sandbox" / "Dockerfile"
+    if not dockerfile.exists():
+        console.print(f"[bold red]Cannot build {SANDBOX_IMAGE}: {dockerfile} not found.[/]")
+        return False
+    console.print(f"[dim]Sandbox image {SANDBOX_IMAGE} not found — building it (one-time)...[/dim]")
+    try:
+        bp = subprocess.run(
+            [bin_, "build", "-t", SANDBOX_IMAGE, "-f", str(dockerfile), str(dockerfile.parent)],
+            capture_output=True, text=True, timeout=1800, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        console.print("[bold red]Sandbox image build timed out.[/]")
+        return False
+    if bp.returncode != 0:
+        console.print(f"[bold red]Sandbox image build failed:[/] {(bp.stderr or bp.stdout or '')[-400:].strip()}")
+        return False
+    return True
+
+
 # ------------------------------------------------------------------ #
 #  In-container runner: starts sinkhole, runs the MCP server under
 #  strace, drives the full stdio JSON-RPC session, dumps artifacts.
@@ -106,6 +141,7 @@ manifest = {
     "call_log": [], "adversarial_log": [], "server_cmd": [],
     "server_stderr_tail": "", "error": "",
     "sinkhole_launched": False, "sinkhole_ready": False,
+    "session_complete": False,
     "server_uid": UNPRIV_UID,
 }
 
@@ -185,14 +221,32 @@ def _entry_from_pkgjson(pkgdir):
     return (pkgdir / entry).resolve()
 
 server_cmd = None
+server_cwd = None  # local servers run with cwd=/mcp-server (relative entry/imports)
 try:
     if TARGET_TYPE == "npm":
         pkgdir = pathlib.Path("/stage/node_modules") / PKG
         server_cmd = ["node", str(_entry_from_pkgjson(pkgdir))]
     else:
         md = pathlib.Path("/mcp-server")
-        if (md / "package.json").exists():
-            server_cmd = ["node", str(_entry_from_pkgjson(md))]
+        server_cwd = str(md)
+        pj = md / "package.json"
+        if pj.exists():
+            data = json.loads(pj.read_text(encoding="utf-8"))
+            # Honor the declared start command (e.g. "python server.py") instead
+            # of assuming node — many local servers are Python with a JS-looking
+            # package.json. Normalize `python` -> `python3` (image has python3).
+            start = (data.get("scripts") or {}).get("start")
+            if isinstance(start, str) and start.strip():
+                import shlex as _shlex
+                parts = _shlex.split(start)
+                if parts and parts[0] == "python":
+                    parts[0] = "python3"
+                server_cmd = parts
+            if not server_cmd:
+                # Fall back to bin/main, picking the interpreter by extension.
+                entry = _entry_from_pkgjson(md)
+                interp = "python3" if str(entry).endswith(".py") else "node"
+                server_cmd = [interp, str(entry)]
         elif (md / "server.py").exists():
             server_cmd = ["python3", str(md / "server.py")]
         elif (md / "index.js").exists():
@@ -231,7 +285,7 @@ manifest["server_cmd"] = server_cmd
 strace_cmd = ["strace", "-f", "-u", UNPRIV_NAME, "-e", "trace=" + SYSCALLS,
               "-yy", "-s", "2000", "-o", STRACE_LOG] + server_cmd
 try:
-    proc = subprocess.Popen(strace_cmd, stdin=subprocess.PIPE,
+    proc = subprocess.Popen(strace_cmd, cwd=server_cwd, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 except Exception as e:
     dump(err="spawn: %r" % e)
@@ -377,6 +431,11 @@ try:
                     manifest["adversarial_log"].append({"tool_name": name, "payload": payload,
                                                         "timestamp": time.time(),
                                                         "server_crashed": True, "runner_error": repr(e)})
+
+        # Set ONLY after discovery + every tool call + every adversarial probe
+        # finished. It is NOT set in finally, so a timeout/kill mid-session leaves
+        # it False and the host refuses a CLEAN verdict on a half-run session.
+        manifest["session_complete"] = True
 except Exception as e:
     manifest["error"] = (manifest.get("error") or "") + (" session: %r" % e)
 finally:
@@ -412,16 +471,41 @@ sys.exit(0)
 # ------------------------------------------------------------------ #
 #  Phase 1 — fetch (npm) with --ignore-scripts (NO code execution)
 # ------------------------------------------------------------------ #
-def _npm_prefetch(package: str, timeout: int) -> Optional[Path]:
+def _npm_install_name(spec: str) -> str:
+    """
+    Resolve the installed package *directory* name from an npm install spec,
+    stripping the version/tag but preserving the scope (npm installs
+    ``demo@1.2.3`` into ``node_modules/demo``, not ``node_modules/demo@1.2.3``):
+
+      demo@1.2.3        -> demo
+      @scope/pkg@1.2.3  -> @scope/pkg
+      @scope/pkg        -> @scope/pkg
+      demo              -> demo
+    """
+    spec = spec.strip()
+    if spec.startswith("@"):
+        at = spec.find("@", 1)  # the second '@' (if any) begins the version/tag
+        return spec[:at] if at != -1 else spec
+    return spec.split("@", 1)[0]
+
+
+def _npm_prefetch(package: str, pkg_name: str, timeout: int) -> Optional[Path]:
     staging = Path(tempfile.mkdtemp(prefix="tt_mcp_stage_"))
+    cname = f"tt-mcp-fetch-{os.getpid()}-{int(time.time() * 1000)}"
     fetch_script = (
         "set -e; cd /stage; "
         "npm init -y >/dev/null 2>&1 || true; "
         "npm install --ignore-scripts --no-audit --no-fund --no-save "
-        f"{_shq(package)}"
+        f"{_shq(package)}; "
+        # The detonation server runs as an unprivileged UID and must traverse the
+        # staged tree (mounted :ro) to load the package. mkdtemp creates the dir
+        # 0700, which `nobody` cannot enter on ordinary Linux bind mounts, so make
+        # the staged tree world-readable/traversable. /out and /evidence are
+        # created INSIDE the detonation container and are never part of this mount.
+        "chmod -R a+rX /stage"
     )
     cmd = [
-        _docker_bin(), "run", "--rm",
+        _docker_bin(), "run", "--name", cname, "--rm",
         "--network", "bridge",
         "--memory", "1g", "--cpus", "1",
         "--pids-limit", "256",
@@ -435,9 +519,12 @@ def _npm_prefetch(package: str, timeout: int) -> Optional[Path]:
                             timeout=timeout, env=_docker_env())
     except subprocess.TimeoutExpired:
         console.print(f"[bold red]Fetch timeout:[/] npm install exceeded {timeout}s.")
+        # The --rm only triggers on clean exit; force-remove the lingering container.
+        subprocess.run([_docker_bin(), "rm", "-f", cname],
+                       capture_output=True, timeout=15, env=_docker_env())
         shutil.rmtree(staging, ignore_errors=True)
         return None
-    installed = staging / "node_modules" / package
+    installed = staging / "node_modules" / Path(pkg_name)
     if cp.returncode != 0 or not installed.exists():
         tail = (cp.stderr or cp.stdout or "")[-400:]
         console.print(f"[bold red]Fetch failed[/] (rc={cp.returncode}): {tail.strip()}")
@@ -495,6 +582,8 @@ def _detonate(
     local_path: Optional[Path],
     timeout: int,
     server_args: Optional[List[str]],
+    pkg_name: Optional[str] = None,
+    tool_delay: float = 0.4,
 ) -> Optional[Dict[str, Any]]:
     out_dir = Path(tempfile.mkdtemp(prefix="tt_mcp_out_"))
     cname = f"tt-mcp-{os.getpid()}-{int(time.time() * 1000)}"
@@ -528,9 +617,12 @@ def _detonate(
     cmd.extend([
         "-v", f"{out_dir}:/out:rw",
         "-e", f"TT_TARGET_TYPE={target_type}",
-        "-e", f"TT_PKG={target if target_type == 'npm' else ''}",
+        # TT_PKG is the resolved package *directory* name (scope kept, version
+        # stripped) so the runner finds /stage/node_modules/<name>.
+        "-e", f"TT_PKG={(pkg_name or target) if target_type == 'npm' else ''}",
         "-e", f"TT_STRACE_SYSCALLS={MCP_STRACE_SYSCALLS}",
         "-e", f"TT_SERVER_ARGS={json.dumps(server_args or [])}",
+        "-e", f"TT_TOOL_DELAY={float(tool_delay)}",
         SANDBOX_IMAGE,
         "python3", "-c", _MCP_RUNNER_PY,
     ])
@@ -598,6 +690,13 @@ def _detonate(
         console.print("[bold red]Sinkhole never became ready — egress detection was blind; "
                       "refusing to score, never CLEAN.[/]")
         return None
+    # The handshake succeeded but the tool-call / adversarial-probe session did
+    # not run to completion (e.g. detonation timeout) — the early-written manifest
+    # must NOT be scored CLEAN on a half-finished session.
+    if manifest.get("connected") and not manifest.get("session_complete"):
+        console.print("[bold red]MCP session did not complete (connected but probing cut short) — "
+                      "refusing to score as CLEAN.[/]")
+        return None
 
     return {
         "log_path": str(host_log),
@@ -618,6 +717,7 @@ def run_mcp_sandbox(
     transport: str = "stdio",
     timeout: int = 60,
     server_args: Optional[List[str]] = None,
+    tool_delay: float = 0.4,
 ) -> Optional[Dict[str, Any]]:
     """
     Two-phase sandbox run.
@@ -633,10 +733,15 @@ def run_mcp_sandbox(
     """
     staging: Optional[Path] = None
     local_path: Optional[Path] = None
+    pkg_name: Optional[str] = None
+
+    if not _ensure_image():
+        return None
 
     if target_type == "npm":
+        pkg_name = _npm_install_name(target)
         console.print(f"[dim]Phase 1 — fetching {target} (--ignore-scripts, no code execution)...[/dim]")
-        staging = _npm_prefetch(target, timeout=max(timeout, 120))
+        staging = _npm_prefetch(target, pkg_name, timeout=max(timeout, 120))
         if staging is None:
             return None
     else:
@@ -654,6 +759,8 @@ def run_mcp_sandbox(
             local_path=local_path,
             timeout=max(timeout, 90),
             server_args=server_args,
+            pkg_name=pkg_name,
+            tool_delay=tool_delay,
         )
     finally:
         if staging is not None:

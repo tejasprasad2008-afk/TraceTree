@@ -78,7 +78,7 @@ CSV_COLUMNS = [
 # Executed strictly INSIDE the --network none Docker container.
 # Keeps decryption, zip-slip checks, size limits, and pip install off the host.
 _CONTAINER_RUNNER_PY = r"""
-import os, pathlib, shutil, subprocess, sys, tarfile, zipfile
+import os, pathlib, shutil, subprocess, sys, tarfile, tempfile, zipfile
 
 in_file = pathlib.Path("/in") / os.environ["TT_FILENAME"]
 is_encrypted = os.environ.get("TT_ENCRYPTED", "0") == "1"
@@ -127,6 +127,41 @@ def find_install_target(root: pathlib.Path):
         if hits:
             return str(hits[0].parent), f"source_{marker}"
     return None, "no_install_marker"
+
+def safe_extract_tar(tp: pathlib.Path, dst: pathlib.Path) -> None:
+    # Zip-slip-safe, size-capped tar extraction. Skips symlinks/hardlinks/devices
+    # (path-escape vectors) and regular-only files, mirroring safe_extract_zip.
+    dst_res = dst.resolve()
+    total = 0
+    with tarfile.open(tp, "r:*") as tf:
+        for member in tf.getmembers():
+            target = (dst / member.name).resolve()
+            if target != dst_res and dst_res not in target.parents:
+                raise RuntimeError(f"blocked tar-slip path: {member.name}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isreg():
+                continue
+            total += max(0, member.size)
+            if total > max_extract_bytes:
+                raise RuntimeError("tar exceeds 32 MiB cap")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+def _locate_import_root(exdir: pathlib.Path) -> str:
+    # sdists extract to <name>-<ver>/...; the import root is the dir holding
+    # setup.py/pyproject.toml, else the single top-level dir, else exdir itself.
+    for marker in ("setup.py", "pyproject.toml"):
+        hits = sorted(exdir.rglob(marker))
+        if hits:
+            return str(hits[0].parent)
+    subdirs = [p for p in exdir.iterdir() if p.is_dir()]
+    return str(subdirs[0]) if len(subdirs) == 1 else str(exdir)
 
 install_target = None
 install_format = "unknown"
@@ -205,10 +240,24 @@ try:
                 break
         # Fallback: discover top-level modules in the extracted source tree so
         # import-time payloads detonate even when pip could not register metadata.
+        # For archive inputs the install_target is the archive FILE itself; its
+        # parent dir holds no importable source. Extract it and locate the real
+        # import root so PYTHONPATH points at a tree the probe can import from.
         src_dir = ""
         try:
             it = pathlib.Path(install_target)
-            src_dir = str(it if it.is_dir() else it.parent)
+            if it.is_dir():
+                src_dir = str(it)
+            elif it.name.endswith((".tar.gz", ".tgz")):
+                exdir = pathlib.Path(tempfile.mkdtemp(prefix="tt_src_"))
+                safe_extract_tar(it, exdir)
+                src_dir = _locate_import_root(exdir)
+            elif it.name.endswith(".whl"):
+                exdir = pathlib.Path(tempfile.mkdtemp(prefix="tt_src_"))
+                safe_extract_zip(it, exdir)
+                src_dir = _locate_import_root(exdir)
+            else:
+                src_dir = str(it.parent)
         except Exception:
             src_dir = ""
         if src_dir:

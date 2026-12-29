@@ -46,6 +46,21 @@ def _twig_argv() -> List[str]:
     return shlex.split(_DEFAULT_TWIG)
 
 
+def _display_name(target: Target) -> str:
+    """Name (with version, if any) used in results/SARIF for traceability."""
+    return f"{target.name}@{target.version}" if target.version else target.name
+
+
+# Keys a FINISHED ``twig mcp --output json`` report always carries.  Their
+# presence is how we tell a real verdict apart from an engine/usage failure
+# that merely shares an exit code.
+_REPORT_MARKERS = ("ml_verdict", "risk_score")
+
+
+def _is_completed_report(report: dict) -> bool:
+    return isinstance(report, dict) and any(k in report for k in _REPORT_MARKERS)
+
+
 def build_command(target: Target, *, allow_network: bool = False, timeout: int = 120) -> List[str]:
     """Build the ``twig mcp`` command line for a target.
 
@@ -55,7 +70,10 @@ def build_command(target: Target, *, allow_network: bool = False, timeout: int =
     """
     argv = _twig_argv() + ["mcp", "--output", "json", "--timeout", str(timeout)]
     if target.ecosystem == "npm":
-        argv += ["--npm", target.name]
+        # Pin to the declared/resolved version so the engine detonates exactly
+        # what the manifest requested, not the registry default.
+        pkg = f"{target.name}@{target.version}" if target.version else target.name
+        argv += ["--npm", pkg]
     elif target.ecosystem == "local":
         argv += ["--path", target.name]
     elif target.ecosystem == "pypi":
@@ -74,6 +92,13 @@ def _subprocess_runner(argv: Sequence[str], timeout: float) -> RunOutput:
     env = dict(os.environ)
     # Honor the documented engine env contract.
     env.setdefault("DOCKER_HOST", "unix:///var/run/docker.sock")
+    # The engine prints its JSON report through Rich; with no TTY (captured
+    # output) Rich soft-wraps at 80 cols and would inject newlines mid-token,
+    # corrupting the JSON.  Force a very wide console so the report stays on one
+    # logical line.  (The fully robust fix is an engine-side raw emit; this is
+    # the CI-side mitigation.)
+    env["COLUMNS"] = "100000"
+    env["TERM"] = "dumb"
     try:
         proc = subprocess.run(
             list(argv),
@@ -91,7 +116,14 @@ def _subprocess_runner(argv: Sequence[str], timeout: float) -> RunOutput:
             f"engine timed out after {timeout}s",
         )
     except FileNotFoundError as e:
+        # Engine binary is absent.
         return RunOutput(127, "", f"engine not found: {e}")
+    except OSError as e:
+        # Engine exists but could not be launched (e.g. not executable ->
+        # PermissionError, or any other spawn-time OSError).  Surface it as an
+        # ERROR result instead of letting it abort the whole gate, so
+        # --no-fail-on-error can still take effect.
+        return RunOutput(126, "", f"engine could not be launched: {e}")
 
 
 def _extract_json(stdout: str) -> dict:
@@ -107,26 +139,24 @@ def _extract_json(stdout: str) -> dict:
         return json.loads(stdout)
     except json.JSONDecodeError:
         pass
-    # Find the last top-level {...} block.
-    depth = 0
-    start = -1
-    candidate = ""
-    for i, ch in enumerate(stdout):
-        if ch == "{":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == "}":
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and start >= 0:
-                    candidate = stdout[start : i + 1]
-    if candidate:
+    # Rich panels may precede the report.  Scan each '{' and let the JSON
+    # decoder parse one full value from there.  raw_decode is string- and
+    # escape-aware, so braces inside a string literal (e.g. a description
+    # `"has a { brace"`) do not break boundary detection the way naive brace
+    # counting would.  Return the LAST object that parses to a dict — the
+    # engine prints the report last.
+    decoder = json.JSONDecoder()
+    result: dict = {}
+    i = stdout.find("{")
+    while i != -1:
         try:
-            return json.loads(candidate)
+            obj, _end = decoder.raw_decode(stdout, i)
         except json.JSONDecodeError:
-            return {}
-    return {}
+            obj = None
+        if isinstance(obj, dict):
+            result = obj
+        i = stdout.find("{", i + 1)
+    return result
 
 
 def run_target(
@@ -142,7 +172,7 @@ def run_target(
         argv = build_command(target, allow_network=allow_network, timeout=timeout)
     except ValueError as e:
         return TargetResult(
-            target=target.name,
+            target=_display_name(target),
             ecosystem=target.ecosystem,
             verdict=Verdict.ERROR,
             exit_code=-1,
@@ -150,18 +180,35 @@ def run_target(
         )
 
     t0 = time.monotonic()
-    # Give the engine subprocess a little longer than its own analysis timeout.
-    out = runner(argv, float(timeout + 60))
+    # The engine runs TWO sandbox phases, each with its own per-phase limit:
+    # fetch = max(timeout, 120)s, detonate = max(timeout, 90)s (mcp/sandbox.py).
+    # The outer subprocess timeout must budget BOTH phases plus container
+    # startup/cleanup, or a run that satisfies each per-phase limit still gets
+    # killed here and mislabeled as a timeout ERROR.
+    outer_timeout = max(timeout, 120) + max(timeout, 90) + 90  # phases + margin
+    out = runner(argv, float(outer_timeout))
     dur = time.monotonic() - t0
 
     verdict = Verdict.from_exit_code(out.exit_code)
     report = _extract_json(out.stdout)
+
+    # A 0/1/2 exit code is only a real verdict if the engine actually completed
+    # an analysis and emitted its report.  The engine also exits 1 on a
+    # missing-path / failed sandbox (no report -> would mislabel MALICIOUS and
+    # ignore --no-fail-on-error) and exits 2 on a usage error (no report ->
+    # would mislabel NEEDS_REVIEW and PASS by default).  Without a completed
+    # report, downgrade to ERROR and keep the diagnostic.
+    if verdict is not Verdict.ERROR and not _is_completed_report(report):
+        verdict = Verdict.ERROR
+
     error = None
     if verdict is Verdict.ERROR:
-        error = (out.stderr or out.stdout or "engine returned no verdict").strip()[:2000]
+        error = (
+            out.stderr or out.stdout or "engine returned no completed verdict"
+        ).strip()[:2000]
 
     return TargetResult(
-        target=target.name,
+        target=_display_name(target),
         ecosystem=target.ecosystem,
         verdict=verdict,
         exit_code=out.exit_code,

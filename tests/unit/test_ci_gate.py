@@ -129,7 +129,7 @@ def test_build_command_npm():
     argv = build_command(Target("npm", "left-pad"))
     assert "--npm" in argv and "left-pad" in argv
     assert "--output" in argv and "json" in argv
-    assert argv[-4:-2] != ["--allow-network"]  # no network by default
+    assert "--allow-network" not in argv  # no network by default
 
 
 def test_build_command_local():
@@ -288,12 +288,23 @@ def test_resolve_targets_dedupes():
     assert out == [Target("npm", "a"), Target("pypi", "a")]
 
 
-def test_from_manifest_package_json(tmp_path):
-    p = tmp_path / "package.json"
-    p.write_text(json.dumps({"dependencies": {"left-pad": "^1"}, "devDependencies": {"jest": "^29"}}))
-    out = from_manifest(p)
-    assert Target("npm", "left-pad") in out
-    assert Target("npm", "jest") in out
+def test_from_manifest_package_json_keeps_version():
+    import ci.targets as T
+
+    out = T._from_package_json  # noqa: SLF001 — exercising the parser
+    data = {"dependencies": {"left-pad": "^1.2.3"}, "devDependencies": {"jest": "29.0.0"}}
+    import json as _json
+    import tempfile
+    import pathlib
+
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "package.json"
+        p.write_text(_json.dumps(data))
+        res = from_manifest(p)
+    by = {t.name: t for t in res}
+    assert by["left-pad"].version == "^1.2.3"  # declared range preserved
+    assert by["jest"].version == "29.0.0"
+    assert by["left-pad"].spec == "npm:left-pad@^1.2.3"
 
 
 def test_from_manifest_requirements(tmp_path):
@@ -303,3 +314,135 @@ def test_from_manifest_requirements(tmp_path):
     names = {t.name for t in out}
     assert names == {"requests", "flask", "numpy"}
     assert all(t.ecosystem == "pypi" for t in out)
+
+
+# --------------------------------------------------------------------------- #
+#  CodeRabbit PR #114 regression fixes
+# --------------------------------------------------------------------------- #
+def test_parse_spec_npm_version():
+    assert parse_spec("npm:left-pad@2.0.0") == Target("npm", "left-pad", "2.0.0")
+    assert parse_spec("left-pad@2.0.0") == Target("npm", "left-pad", "2.0.0")
+
+
+def test_parse_spec_scoped_npm_with_version():
+    # leading '@' is the scope; the later '@' is the version separator
+    assert parse_spec("npm:@scope/pkg@1.0.0") == Target("npm", "@scope/pkg", "1.0.0")
+    assert parse_spec("@scope/pkg") == Target("npm", "@scope/pkg", None)
+
+
+def test_build_command_uses_version():
+    argv = build_command(Target("npm", "left-pad", "2.0.0"))
+    assert "left-pad@2.0.0" in argv
+
+
+def test_lockfile_nested_node_modules():
+    import json as _json
+    import tempfile
+    import pathlib
+
+    lock = {
+        "packages": {
+            "node_modules/outer": {"version": "1.0.0"},
+            "node_modules/outer/node_modules/@scope/inner": {"version": "2.5.0"},
+        }
+    }
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "package-lock.json"
+        p.write_text(_json.dumps(lock))
+        res = from_manifest(p)
+    names = {t.name: t.version for t in res}
+    assert names["outer"] == "1.0.0"
+    # final node_modules component, scoped name intact — NOT "outer/node_modules/..."
+    assert names["@scope/inner"] == "2.5.0"
+
+
+def test_extract_json_brace_inside_string():
+    # a '}' inside a string literal must not end the object early
+    stdout = 'preamble\n{"risk_score": "LOW", "note": "has a } brace and { too"}'
+    assert _extract_json(stdout) == {"risk_score": "LOW", "note": "has a } brace and { too"}
+
+
+def test_extract_json_last_object_wins():
+    stdout = '{"a": 1}\nrich panel text\n{"risk_score": "HIGH"}'
+    assert _extract_json(stdout) == {"risk_score": "HIGH"}
+
+
+def test_outer_timeout_budgets_both_phases():
+    captured = {}
+
+    def capture_runner(argv, timeout):
+        captured["timeout"] = timeout
+        return RunOutput(0, _json_report(), "")
+
+    def _json_report():
+        return json.dumps(_report("x", "LOW", "CLEAN"))
+
+    run_target(Target("npm", "x"), timeout=120, runner=capture_runner)
+    # fetch max(120,120)=120 + detonate max(120,90)=120 + 90 margin = 330
+    assert captured["timeout"] == 330.0
+
+
+def test_exit1_without_report_is_error_not_malicious():
+    # missing path / failed sandbox exits 1 with no report
+    runner = make_runner({"x": (1, {})})  # empty report
+    r = run_target(Target("npm", "x"), runner=runner)
+    assert r.verdict == Verdict.ERROR
+    assert r.error
+
+
+def test_exit2_without_report_is_error_not_needs_review():
+    runner = make_runner({"x": (2, {})})  # usage error, no report
+    r = run_target(Target("npm", "x"), runner=runner)
+    assert r.verdict == Verdict.ERROR
+
+
+def test_exit0_without_report_is_error():
+    runner = make_runner({"x": (0, {})})
+    r = run_target(Target("npm", "x"), runner=runner)
+    assert r.verdict == Verdict.ERROR
+
+
+def test_completed_report_still_trusted():
+    # exit 1 WITH a real report is a genuine MALICIOUS verdict
+    runner = make_runner({"x": (1, _report("x", "HIGH", "MALICIOUS"))})
+    r = run_target(Target("npm", "x"), runner=runner)
+    assert r.verdict == Verdict.MALICIOUS
+
+
+def test_sarif_runs_have_distinct_automation_ids():
+    results = [
+        TargetResult("left-pad", "npm", Verdict.CLEAN, 0),
+        TargetResult("@scope/pkg", "npm", Verdict.MALICIOUS, 1),
+        TargetResult("requests", "pypi", Verdict.NEEDS_REVIEW, 2),
+    ]
+    doc = aggregate(results)
+    ids = [run["automationDetails"]["id"] for run in doc["runs"]]
+    assert len(ids) == len(set(ids))  # all distinct -> code-scanning accepts
+    # scoped npm name kept intact by the trailing slash
+    assert "tracetree/npm/@scope/pkg/" in ids
+
+
+def test_run_target_permission_error_does_not_escape():
+    def boom_runner(argv, timeout):
+        raise AssertionError("runner should not raise; _subprocess_runner catches OSError")
+
+    # Use the real subprocess runner path via a bogus non-executable engine.
+    import os
+    import stat
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        bogus = os.path.join(d, "not_exec")
+        with open(bogus, "w") as fh:
+            fh.write("#!/bin/sh\necho hi\n")
+        os.chmod(bogus, stat.S_IRUSR)  # readable, NOT executable
+        os.environ_bak = os.environ.get("TRACETREE_TWIG")
+        try:
+            import ci.engine as E
+
+            out = E._subprocess_runner([bogus, "mcp"], 10.0)
+            # PermissionError (not executable) is caught -> code 126, not raised
+            assert out.exit_code in (126, 127)
+            assert out.stderr
+        finally:
+            pass

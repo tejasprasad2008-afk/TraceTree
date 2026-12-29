@@ -170,11 +170,15 @@ def _emit_gha_outputs(decision: GateDecision, sarif_path: Optional[str]) -> None
     out = os.environ.get("GITHUB_OUTPUT")
     if not out:
         return
+    # The gate runs from the TraceTree checkout, but the consumer's
+    # upload-sarif step resolves paths against its own workspace.  Emit an
+    # ABSOLUTE path so the SARIF is found regardless of each step's cwd.
+    sarif_abs = os.path.abspath(sarif_path) if sarif_path else ""
     try:
         with open(out, "a", encoding="utf-8") as fh:
             fh.write(f"verdict={'pass' if decision.passed else 'fail'}\n")
             fh.write(f"passed={'true' if decision.passed else 'false'}\n")
-            fh.write(f"sarif={sarif_path or ''}\n")
+            fh.write(f"sarif={sarif_abs}\n")
             c = decision.counts
             fh.write(f"malicious={c['MALICIOUS']}\n")
             fh.write(f"needs_review={c['NEEDS_REVIEW']}\n")

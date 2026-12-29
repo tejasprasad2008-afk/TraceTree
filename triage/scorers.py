@@ -11,7 +11,9 @@ maliciousness; they only estimate "worth detonating".
 """
 from __future__ import annotations
 
-from triage.models import PackageMeta, Signal
+import re
+
+from triage.models import REGISTRY_PYPI, PackageMeta, Signal
 from triage.typosquat_data import top_names
 
 # --- signal names (stable ids used in Candidate.signals_hit) ----------------
@@ -108,6 +110,23 @@ def _bare_name(name: str) -> str:
     n = name.lower()
     if n.startswith("@") and "/" in n:
         n = n.split("/", 1)[1]
+    return n
+
+
+# PEP 503: runs of ``. _ -`` are equivalent and collapse to a single ``-``.
+_PYPI_SEP = re.compile(r"[-_.]+")
+
+
+def _norm_name(name: str, registry: str) -> str:
+    """Registry-aware name normalization for the typosquat compare.
+
+    npm: scope-strip + lower-case only. PyPI: additionally collapse runs of
+    ``. _ -`` to ``-`` (PEP 503), so ``python_dateutil`` and
+    ``python-dateutil`` are the *same* name, not a typosquat.
+    """
+    n = _bare_name(name)
+    if registry == REGISTRY_PYPI:
+        n = _PYPI_SEP.sub("-", n).strip("-")
     return n
 
 
@@ -236,13 +255,13 @@ def score_typosquat(
     An exact match is *not* a typosquat (it is the real package), so it never
     fires. Very short names (< 4 chars) are skipped to curb noise.
     """
-    bare = _bare_name(meta.name)
+    bare = _norm_name(meta.name, meta.registry)
     if len(bare) < 4:
         return Signal(SIG_TYPOSQUAT, False, weight, "name too short to judge")
     best_target = None
     best_dist = max_distance + 1
     for target in top_names(meta.registry):
-        t = _bare_name(target)
+        t = _norm_name(target, meta.registry)
         if t == bare:
             return Signal(SIG_TYPOSQUAT, False, weight,
                           f"exact match of popular '{target}' (not a squat)")

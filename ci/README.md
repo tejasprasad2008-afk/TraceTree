@@ -49,8 +49,11 @@ The engine runs packages inside Docker. The gate honors:
 - `DOCKER_HOST` — defaults to `unix:///var/run/docker.sock`.
 - `TRACETREE_TWIG` — how to invoke the engine (default: the `twig`
   console-script; e.g. `./venv/bin/python3.14 cli.py` in a dev checkout).
-- `NPM_CONFIG_REGISTRY` — npm registry for package fetch (set via the Action's
-  `registry` input).
+- `NPM_CONFIG_REGISTRY` — npm registry (set via the Action's `registry` input).
+  **Caveat:** the engine's fetch runs `npm install` inside a Docker container
+  that does not currently forward this env, so a custom registry only takes
+  effect once the engine (`mcp/sandbox.py` `_npm_prefetch`) passes it into the
+  container. Host-level tooling honors it today; the in-container fetch does not.
 
 ## GitHub Action
 
@@ -65,7 +68,7 @@ must provide it.
 | `list-file`        | `""`                  | file of specs                             |
 | `manifest`         | `""`                  | package.json / lock / requirements.txt    |
 | `strict`           | `false`               | fail on NEEDS_REVIEW too                  |
-| `allow-network`    | `false`               | allow sandbox egress                      |
+| `allow-network`    | `false`               | **no effect** — detonation is always `--network none`; kept for compatibility |
 | `timeout`          | `120`                 | per-target analysis timeout (s)           |
 | `registry`         | `""`                  | npm registry URL                          |
 | `sarif-path`       | `tracetree-gate.sarif`| SARIF output path                         |

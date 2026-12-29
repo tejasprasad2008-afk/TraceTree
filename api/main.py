@@ -182,7 +182,13 @@ def _ensure_ollama_model(base_url: str, model: str) -> Dict[str, bool]:
         or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
     ):
         raise HTTPException(status_code=400, detail="For safety, Ollama must use a local loopback URL.")
-    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    # parsed.port raises ValueError for an out-of-range port (e.g. :65536);
+    # surface it as a 400, not an unhandled 500.
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Ollama URL has an invalid port.")
+    port = explicit_port if explicit_port is not None else (443 if parsed.scheme == "https" else 80)
     if port not in _allowed_ollama_ports():
         raise HTTPException(
             status_code=400,

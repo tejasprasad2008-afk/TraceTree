@@ -48,42 +48,97 @@ jobs:
           # Build the detonation sandbox image the engine runs packages in.
           docker build -t cascade-sandbox:latest ./sandbox
 
-      # --- Detect added/changed dependencies (intentionally simple) ----------
-      # Emits specs like "npm:left-pad" / "pypi:requests" for lines ADDED to the
-      # manifest in this PR. Swap in your preferred dep-diff tool if you want
-      # version-aware resolution.
+      # --- Detect added/changed dependencies -------------------------------
+      # Parses the base and head revisions of each watched manifest as JSON (or
+      # as requirements text) and diffs the dependency sets, so compact
+      # one-line JSON and lockfiles are handled correctly — not line regexes.
+      # Emits validated specs like "npm:left-pad@2.0.0" / "pypi:requests".
       - name: Detect changed dependencies
         id: deps
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          base="$BASE_SHA"
-          specs=""
-          # Accept only well-formed package names; a crafted name in a manifest
-          # must never flow unchecked into a later shell/target spec.
-          name_re='^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$'
-          add_from_requirements() {
-            while IFS= read -r line; do
-              name=$(echo "$line" | sed -E 's/^\+//' | sed -E 's/[[:space:]]*([A-Za-z0-9._-]+).*/\1/')
-              if [ -n "$name" ] && printf '%s' "$name" | grep -qE "$name_re"; then
-                specs="$specs pypi:$name"
-              fi
-            done < <(git diff "$base" -- requirements.txt | grep -E '^\+[A-Za-z0-9]' || true)
-          }
-          add_from_package_json() {
-            # Added lines inside dependencies look like:  +    "left-pad": "^1.0.0",
-            while IFS= read -r line; do
-              name=$(echo "$line" | grep -oE '"[^"]+"' | head -1 | tr -d '"')
-              if [ -n "$name" ] && printf '%s' "$name" | grep -qE "$name_re"; then
-                specs="$specs npm:$name"
-              fi
-            done < <(git diff "$base" -- package.json | grep -E '^\+[[:space:]]+"[^"]+":' || true)
-          }
-          [ -f requirements.txt ] && add_from_requirements
-          [ -f package.json ] && add_from_package_json
-          specs=$(echo "$specs" | xargs || true)
-          echo "Changed dependency specs: ${specs:-<none>}"
-          echo "specs=$specs" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, subprocess, sys
+
+          base = os.environ["BASE_SHA"]
+          NAME_RE = re.compile(r"^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$")
+          VER_RE = re.compile(r"^[0-9A-Za-z^~>=<* .|xX._+-]+$")
+
+          def show(ref, path):
+              try:
+                  return subprocess.run(["git", "show", f"{ref}:{path}"],
+                                        capture_output=True, text=True, check=True).stdout
+              except subprocess.CalledProcessError:
+                  return None  # file absent at that ref
+
+          def npm_deps(text):
+              if not text:
+                  return {}
+              try:
+                  d = json.loads(text)
+              except json.JSONDecodeError:
+                  return {}
+              out = {}
+              # package.json ranges
+              for k in ("dependencies", "devDependencies", "optionalDependencies"):
+                  for n, v in (d.get(k) or {}).items():
+                      out[n] = v if isinstance(v, str) else ""
+              # package-lock v2/v3 resolved versions (final node_modules segment)
+              for key, meta in (d.get("packages") or {}).items():
+                  if key.startswith("node_modules/"):
+                      n = key.rsplit("node_modules/", 1)[1]
+                      out[n] = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
+              # package-lock v1
+              for n, meta in (d.get("dependencies") or {}).items():
+                  out[n] = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
+              return out
+
+          def req_deps(text):
+              out = {}
+              for raw in (text or "").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line or line.startswith("-"):
+                      continue
+                  m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+                  if m:
+                      out[m.group(1)] = ""
+              return out
+
+          MANIFESTS = [
+              ("package.json", "npm", npm_deps),
+              ("package-lock.json", "npm", npm_deps),
+              ("requirements.txt", "pypi", req_deps),
+          ]
+
+          changed = subprocess.run(["git", "diff", "--name-only", base, "--"],
+                                   capture_output=True, text=True).stdout.split()
+
+          specs, touched = [], []
+          for path, eco, parse in MANIFESTS:
+              if path not in changed and not os.path.exists(path):
+                  continue
+              if path in changed:
+                  touched.append(path)
+              before, after = parse(show(base, path)), parse(show("HEAD", path) or (open(path).read() if os.path.exists(path) else None))
+              for name, ver in after.items():
+                  if before.get(name) == ver and name in before:
+                      continue  # unchanged
+                  if not NAME_RE.match(name):
+                      print(f"::warning::skipped malformed dependency name: {name!r}", file=sys.stderr)
+                      continue
+                  if eco == "npm" and ver and VER_RE.match(ver) and ":" not in ver and "/" not in ver:
+                      specs.append(f"npm:{name}@{ver}")
+                  else:
+                      specs.append(f"{eco}:{name}")
+
+          specs = sorted(set(specs))
+          if touched and not specs:
+              print(f"::warning::manifest(s) changed ({', '.join(touched)}) but no new/changed "
+                    f"dependencies were detected; nothing detonated.", file=sys.stderr)
+          print("Changed dependency specs:", specs or "<none>", file=sys.stderr)
+          print("specs=" + " ".join(specs))
+          PY
 
       - name: Run TraceTree dependency gate
         id: gate
