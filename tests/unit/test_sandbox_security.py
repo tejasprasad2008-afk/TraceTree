@@ -7,10 +7,17 @@ O_NOFOLLOW and requires a regular single-link file, so a symlink planted at an
 artifact path cannot make the host read an arbitrary host file.
 """
 import os
+import stat
 
 import pytest
 
-from mcp.sandbox import _read_regular_bytes, _evidence_blocks_clean, _MCP_RUNNER_PY
+from mcp.sandbox import (
+    _read_regular_bytes,
+    _evidence_blocks_clean,
+    _discovery_succeeded,
+    _mirror,
+    _MCP_RUNNER_PY,
+)
 
 
 def test_reads_plain_regular_file(tmp_path):
@@ -82,13 +89,48 @@ def test_strace_argv_terminates_options_before_server_cmd():
     assert '"-o", STRACE_LOG, "--"] + server_cmd' in _MCP_RUNNER_PY
 
 
-def test_session_complete_gated_on_successful_discovery():
-    # The flag is set only inside the discovery_ok branch, and discovery_ok
-    # rejects error/timeout responses — an empty-from-error tool list cannot
-    # mark the session complete.
-    assert "discovery_ok" in _MCP_RUNNER_PY
-    assert '"error" not in tl' in _MCP_RUNNER_PY
-    assert 'manifest["session_complete"] = True' in _MCP_RUNNER_PY
+def test_discovery_succeeded_only_for_real_response():
+    # This is the EXACT predicate injected into the in-container runner, so these
+    # assertions exercise the real gating logic (not source text).
+    # success — real response, tools is a list (incl. a valid empty list):
+    assert _discovery_succeeded({"result": {"tools": [{"name": "x"}]}}) is True
+    assert _discovery_succeeded({"result": {"tools": []}}) is True
+    # timeout — send() returns None:
+    assert _discovery_succeeded(None) is False
+    # error response:
+    assert _discovery_succeeded({"error": {"code": -32601, "message": "no"}}) is False
+    # malformed result (tools missing / not a list):
+    assert _discovery_succeeded({"result": {}}) is False
+    assert _discovery_succeeded({"result": {"tools": None}}) is False
+
+
+def test_session_complete_only_set_inside_discovery_branch():
+    # Structural guard: moving `manifest["session_complete"] = True` OUT of the
+    # `if discovery_ok:` block (so it fires on timeout/error) must fail this test.
+    src = _MCP_RUNNER_PY
+    assert "discovery_ok = _discovery_succeeded(tl)" in src
+    lines = src.splitlines()
+    gi = next(i for i, l in enumerate(lines) if l.strip() == "if discovery_ok:")
+    if_indent = len(lines[gi]) - len(lines[gi].lstrip())
+    sc = [i for i, l in enumerate(lines) if 'manifest["session_complete"] = True' in l]
+    assert sc, "session_complete assignment missing"
+    for i in sc:
+        assert i > gi, "session_complete set before the discovery branch"
+        indent = len(lines[i]) - len(lines[i].lstrip())
+        assert indent > if_indent, "session_complete not nested inside `if discovery_ok:`"
+
+
+def test_mirror_publishes_host_readable_artifact(tmp_path):
+    # Finding 1 regression: mkstemp creates 0600; os.replace preserves it, which
+    # on rootful Linux left published /out artifacts unreadable by the host user.
+    # _mirror must chmod published copies to a host-readable mode.
+    src = tmp_path / "evidence.log"
+    src.write_bytes(b"strace data")
+    dst = tmp_path / "out" / "strace.log"
+    dst.parent.mkdir()
+    _mirror(str(src), dst)
+    assert dst.exists() and dst.read_bytes() == b"strace data"
+    assert stat.S_IMODE(dst.stat().st_mode) & 0o044, "published artifact not host-readable"
 
 
 def test_start_script_runs_via_shell_with_python_shim():

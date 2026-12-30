@@ -20,6 +20,7 @@ Nothing real is ever forwarded to the network during detonation. The sinkhole is
 a decoy only (layer 1 = --network none, layer 2 = disposable container).
 """
 
+import inspect
 import json
 import os
 import shutil
@@ -99,11 +100,56 @@ def _ensure_image() -> bool:
     return True
 
 
+def _discovery_succeeded(tl):
+    """
+    Whether an MCP tools/list outcome counts as a SUCCESSFUL discovery.
+
+    Only a real, non-error response whose result.tools is a list qualifies. A
+    timeout (tl is None) or an error response yields an empty tool list but is
+    NOT success, so it must not let the session be marked complete. This exact
+    source is injected into the in-container runner (below), so the host tests of
+    this function exercise the identical logic the runner uses.
+    """
+    return (isinstance(tl, dict) and "error" not in tl
+            and isinstance((tl.get("result") or {}).get("tools"), list))
+
+
+def _mirror(src, dst):
+    # root->root copy with atomic replace, so a detonation timeout SIGKILL can
+    # never leave the host a torn manifest / half-written evidence file. Each copy
+    # uses its OWN unique temp file (mkstemp) so the periodic flush worker and the
+    # main-thread dump() can never truncate a shared ".part" inode out from under
+    # each other; the temp is removed if the copy fails before the atomic replace.
+    try:
+        if not os.path.exists(src):
+            return
+        d = os.path.dirname(str(dst)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".mirror_", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+                shutil.copyfileobj(f, out)
+            # mkstemp creates the file 0600 and os.replace preserves it; on rootful
+            # Linux the root runner owns it, so the non-root host user could not
+            # read the PUBLISHED /out trace. Restore 0644 (the pre-race-fix mode)
+            # so published artifacts stay host-readable. /evidence stays root-only.
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ #
 #  In-container runner: starts sinkhole, runs the MCP server under
 #  strace, drives the full stdio JSON-RPC session, dumps artifacts.
+#  The _discovery_succeeded and _mirror sources above are prepended verbatim so
+#  the runner and the host unit tests share one definition.
 # ------------------------------------------------------------------ #
-_MCP_RUNNER_PY = r"""
+_MCP_RUNNER_PY = inspect.getsource(_discovery_succeeded) + inspect.getsource(_mirror) + r"""
 import json, os, pathlib, pwd, queue, re, shutil, subprocess, sys, tempfile, threading, time
 
 # /out is the ONLY host-visible mount and is root-owned. The AUTHORITATIVE
@@ -144,29 +190,6 @@ manifest = {
     "session_complete": False,
     "server_uid": UNPRIV_UID,
 }
-
-def _mirror(src, dst):
-    # root->root copy with atomic replace, so a detonation timeout SIGKILL can
-    # never leave the host a torn manifest / half-written evidence file. Each copy
-    # uses its OWN unique temp file (mkstemp) so the periodic flush worker and the
-    # main-thread dump() can never truncate a shared ".part" inode out from under
-    # each other; the temp is removed if the copy fails before the atomic replace.
-    try:
-        if not os.path.exists(src):
-            return
-        d = os.path.dirname(str(dst)) or "."
-        fd, tmp = tempfile.mkstemp(prefix=".mirror_", dir=d)
-        try:
-            with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
-                shutil.copyfileobj(f, out)
-            os.replace(tmp, dst)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-    except Exception:
-        pass
 
 def _flush():
     _mirror(STRACE_LOG, OUT / "strace.log")
@@ -422,11 +445,10 @@ try:
         manifest["server_info"] = init.get("result", {}) if isinstance(init, dict) else {}
         send("notifications/initialized", {}, notify=True)
         tl = send("tools/list", {})
-        # Discovery is "successful" only when we got a real, non-error tools/list
-        # response whose result.tools is a list. A timeout (tl is None) or an
-        # error response yields an empty list but must NOT count as success.
-        discovery_ok = (isinstance(tl, dict) and "error" not in tl
-                        and isinstance((tl.get("result") or {}).get("tools"), list))
+        # Discovery is "successful" only per _discovery_succeeded (injected at the
+        # top of this runner): a real, non-error tools/list whose result.tools is
+        # a list. A timeout (tl is None) or error response must NOT count.
+        discovery_ok = _discovery_succeeded(tl)
         tools = (tl.get("result") or {}).get("tools") or [] if isinstance(tl, dict) else []
         manifest["tools"] = tools
         dump()  # persist the manifest as soon as discovery resolves
