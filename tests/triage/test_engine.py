@@ -82,6 +82,26 @@ def test_detonate_cmd_unversioned_falls_back_to_bare_name(make_meta):
     assert score_package(m).detonate_cmd == "twig analyze axois --type npm"
 
 
+def test_detonate_cmd_shell_safe_for_bang_version(make_meta):
+    # PEP 440 epoch versions contain '!', which interactive Bash would treat
+    # as history expansion (finding 5090647290). The command must be quoted
+    # so it is safe to paste, while version pinning is preserved.
+    import shlex
+    from triage.models import REGISTRY_PYPI
+    m = make_meta(name="example-package", version="1!2.0",
+                  registry=REGISTRY_PYPI, first_published=days_ago(900),
+                  num_versions=9)
+    cand = score_package(m)
+    # target still version-pinned
+    assert cand.detonate_target == "example-package==1!2.0"
+    # '!' forces quoting of that token
+    assert "'example-package==1!2.0'" in cand.detonate_cmd
+    # and the command round-trips back to the exact argv
+    assert shlex.split(cand.detonate_cmd) == [
+        "twig", "analyze", "example-package==1!2.0", "--type", "pip"
+    ]
+
+
 def test_score_and_rank_batch(make_meta):
     metas = [
         make_meta(name="axois", first_published=days_ago(3), num_versions=1,

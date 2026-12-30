@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-from mcp.sandbox import _read_regular_bytes
+from mcp.sandbox import _read_regular_bytes, _evidence_blocks_clean, _MCP_RUNNER_PY
 
 
 def test_reads_plain_regular_file(tmp_path):
@@ -56,3 +56,43 @@ def test_hardlink_is_refused(tmp_path):
     link = tmp_path / "strace.log"
     os.link(target, link)
     assert _read_regular_bytes(link) is None
+
+
+# --- CodeRabbit follow-ups at head 6d43944 ------------------------------------
+
+def test_evidence_blocks_clean_requires_session_complete():
+    # Handshake never happened (connected false) -> must not be CLEAN.
+    assert _evidence_blocks_clean({"connected": False, "session_complete": False})
+    # Connected but discovery/probing never finished -> must not be CLEAN.
+    assert _evidence_blocks_clean({"connected": True, "session_complete": False})
+    # Sinkhole launched but never ready -> blind egress detection, not CLEAN.
+    assert _evidence_blocks_clean(
+        {"session_complete": True, "sinkhole_launched": True, "sinkhole_ready": False})
+    # Fully complete session + sinkhole ready -> scoreable (not blocked).
+    assert _evidence_blocks_clean(
+        {"session_complete": True, "sinkhole_launched": True, "sinkhole_ready": True}) is None
+    # Complete session, sinkhole not launched -> scoreable.
+    assert _evidence_blocks_clean({"session_complete": True}) is None
+
+
+def test_strace_argv_terminates_options_before_server_cmd():
+    # `--` must sit immediately before server_cmd so a package-controlled start
+    # token (e.g. a start script beginning "-u root ...") cannot be parsed as a
+    # strace option and run the traced process as root.
+    assert '"-o", STRACE_LOG, "--"] + server_cmd' in _MCP_RUNNER_PY
+
+
+def test_session_complete_gated_on_successful_discovery():
+    # The flag is set only inside the discovery_ok branch, and discovery_ok
+    # rejects error/timeout responses — an empty-from-error tool list cannot
+    # mark the session complete.
+    assert "discovery_ok" in _MCP_RUNNER_PY
+    assert '"error" not in tl' in _MCP_RUNNER_PY
+    assert 'manifest["session_complete"] = True' in _MCP_RUNNER_PY
+
+
+def test_start_script_runs_via_shell_with_python_shim():
+    # Declared start scripts run through a shell (env prefixes / operators /
+    # project-local bins) with a python->python3 shim — NOT shlex-split into argv.
+    assert 'server_cmd = ["sh", "-c", _shell_line]' in _MCP_RUNNER_PY
+    assert 'python() { python3 "$@"; }' in _MCP_RUNNER_PY

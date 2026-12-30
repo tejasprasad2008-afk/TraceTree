@@ -356,6 +356,28 @@ def test_lockfile_nested_node_modules():
     assert names["@scope/inner"] == "2.5.0"
 
 
+def test_lockfile_v1_nested_dependencies():
+    import json as _json
+    import tempfile
+    import pathlib
+
+    lock = {
+        "dependencies": {
+            "outer": {
+                "version": "1.0.0",
+                "dependencies": {"inner": {"version": "2.0.0"}},
+            }
+        }
+    }
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "package-lock.json"
+        p.write_text(_json.dumps(lock))
+        res = from_manifest(p)
+    got = {t.name: t.version for t in res}
+    assert got["outer"] == "1.0.0"
+    assert got["inner"] == "2.0.0"  # nested v1 dependency reached
+
+
 def test_extract_json_brace_inside_string():
     # a '}' inside a string literal must not end the object early
     stdout = 'preamble\n{"risk_score": "LOW", "note": "has a } brace and { too"}'
@@ -365,6 +387,19 @@ def test_extract_json_brace_inside_string():
 def test_extract_json_last_object_wins():
     stdout = '{"a": 1}\nrich panel text\n{"risk_score": "HIGH"}'
     assert _extract_json(stdout) == {"risk_score": "HIGH"}
+
+
+def test_extract_json_nested_does_not_overwrite_report():
+    # the report's own nested objects must NOT replace the outer report
+    stdout = 'preamble\n{"risk_score": "HIGH", "baseline_comparison": {}, "features": {"a": 1}}'
+    out = _extract_json(stdout)
+    assert out.get("risk_score") == "HIGH"  # outer verdict survives, not {}
+
+
+def test_extract_json_nested_then_later_toplevel():
+    stdout = '{"risk_score": "LOW", "x": {"y": 1}}\ntail\n{"risk_score": "HIGH", "z": {}}'
+    # last complete TOP-LEVEL object wins; nested {} never clobbers it
+    assert _extract_json(stdout) == {"risk_score": "HIGH", "z": {}}
 
 
 def test_outer_timeout_budgets_both_phases():

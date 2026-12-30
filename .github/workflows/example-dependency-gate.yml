@@ -63,7 +63,9 @@ jobs:
 
           base = os.environ["BASE_SHA"]
           NAME_RE = re.compile(r"^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$")
-          VER_RE = re.compile(r"^[0-9A-Za-z^~>=<* .|xX._+-]+$")
+          # Only EXACT versions are emitted as name@version; the action validator
+          # rejects range operators (^ ~ >= etc.) and splits space-ranges.
+          EXACT_RE = re.compile(r"^[0-9]+(\.[0-9]+){0,2}([-+][0-9A-Za-z.-]+)?$")
 
           def show(ref, path):
               try:
@@ -72,65 +74,105 @@ jobs:
               except subprocess.CalledProcessError:
                   return None  # file absent at that ref
 
-          def npm_deps(text):
-              if not text:
-                  return {}
+          def _json(text):
               try:
-                  d = json.loads(text)
+                  return json.loads(text) if text else {}
               except json.JSONDecodeError:
                   return {}
-              out = {}
-              # package.json ranges
+
+          # package.json -> {name: declared range}
+          def pkgjson_deps(text):
+              d, out = _json(text), {}
               for k in ("dependencies", "devDependencies", "optionalDependencies"):
                   for n, v in (d.get(k) or {}).items():
                       out[n] = v if isinstance(v, str) else ""
-              # package-lock v2/v3 resolved versions (final node_modules segment)
-              for key, meta in (d.get("packages") or {}).items():
-                  if key.startswith("node_modules/"):
-                      n = key.rsplit("node_modules/", 1)[1]
-                      out[n] = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
-              # package-lock v1
-              for n, meta in (d.get("dependencies") or {}).items():
-                  out[n] = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
               return out
 
+          # lockfile -> {install_path: (name, resolved_version)}  (keyed by PATH so
+          # two install paths of the same name do not collapse)
+          def lock_deps(text):
+              d, out = _json(text), {}
+              for key, meta in (d.get("packages") or {}).items():       # v2/v3
+                  if key.startswith("node_modules/"):
+                      name = key.rsplit("node_modules/", 1)[1]
+                      ver = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
+                      out[key] = (name, ver)
+              def walk(deps, prefix):                                   # v1 (nested)
+                  if not isinstance(deps, dict):
+                      return
+                  for n, meta in deps.items():
+                      p = prefix + "node_modules/" + n
+                      if isinstance(meta, dict):
+                          out[p] = (n, meta.get("version", ""))
+                          walk(meta.get("dependencies"), p + "/")
+                      else:
+                          out[p] = (n, "")
+              walk(d.get("dependencies"), "")
+              return out
+
+          # requirements.txt -> {name: constraint}  (constraint kept so a version
+          # bump is seen as a change even though PyPI targets stay name-only)
           def req_deps(text):
               out = {}
               for raw in (text or "").splitlines():
                   line = raw.split("#", 1)[0].strip()
                   if not line or line.startswith("-"):
                       continue
-                  m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+                  m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$", line)
                   if m:
-                      out[m.group(1)] = ""
+                      out[m.group(1)] = m.group(2).strip()
               return out
 
-          MANIFESTS = [
-              ("package.json", "npm", npm_deps),
-              ("package-lock.json", "npm", npm_deps),
-              ("requirements.txt", "pypi", req_deps),
-          ]
+          def emit_npm(name, ver, specs):
+              if not NAME_RE.match(name):
+                  print(f"::warning::skipped malformed npm name: {name!r}", file=sys.stderr)
+                  return
+              if ver and EXACT_RE.match(ver):
+                  specs.append(f"npm:{name}@{ver}")   # exact, validator-safe
+              else:
+                  specs.append(f"npm:{name}")         # range/unknown -> name-only
+
+          def emit_pypi(name, specs):
+              if NAME_RE.match(name):
+                  specs.append(f"pypi:{name}")        # unsupported on mcp path -> ERROR
 
           changed = subprocess.run(["git", "diff", "--name-only", base, "--"],
                                    capture_output=True, text=True).stdout.split()
 
+          def read_head(path):
+              return show("HEAD", path) or (open(path).read() if os.path.exists(path) else None)
+
           specs, touched = [], []
-          for path, eco, parse in MANIFESTS:
-              if path not in changed and not os.path.exists(path):
-                  continue
+
+          def should_process(path):
               if path in changed:
                   touched.append(path)
-              before, after = parse(show(base, path)), parse(show("HEAD", path) or (open(path).read() if os.path.exists(path) else None))
-              for name, ver in after.items():
-                  if before.get(name) == ver and name in before:
-                      continue  # unchanged
-                  if not NAME_RE.match(name):
-                      print(f"::warning::skipped malformed dependency name: {name!r}", file=sys.stderr)
+                  return True
+              return os.path.exists(path)
+
+          # package.json (manifests: diff by name; versions are ranges -> name-only)
+          if should_process("package.json"):
+              before, after = pkgjson_deps(show(base, "package.json")), pkgjson_deps(read_head("package.json"))
+              for name, rng in after.items():
+                  if name in before and before[name] == rng:
                       continue
-                  if eco == "npm" and ver and VER_RE.match(ver) and ":" not in ver and "/" not in ver:
-                      specs.append(f"npm:{name}@{ver}")
-                  else:
-                      specs.append(f"{eco}:{name}")
+                  emit_npm(name, "", specs)  # range -> name-only
+
+          # package-lock.json (lockfile: diff by install PATH -> name@exact)
+          if should_process("package-lock.json"):
+              before, after = lock_deps(show(base, "package-lock.json")), lock_deps(read_head("package-lock.json"))
+              for path, (name, ver) in after.items():
+                  if path in before and before[path] == (name, ver):
+                      continue
+                  emit_npm(name, ver, specs)
+
+          # requirements.txt (diff by name+constraint; emit name-only pypi)
+          if should_process("requirements.txt"):
+              before, after = req_deps(show(base, "requirements.txt")), req_deps(read_head("requirements.txt"))
+              for name, con in after.items():
+                  if name in before and before[name] == con:
+                      continue
+                  emit_pypi(name, specs)
 
           specs = sorted(set(specs))
           if touched and not specs:

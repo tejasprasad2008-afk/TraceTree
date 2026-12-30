@@ -150,12 +150,18 @@ def _extract_json(stdout: str) -> dict:
     i = stdout.find("{")
     while i != -1:
         try:
-            obj, _end = decoder.raw_decode(stdout, i)
+            obj, end = decoder.raw_decode(stdout, i)
         except json.JSONDecodeError:
-            obj = None
+            # Not a JSON object start here — try the next '{'.
+            i = stdout.find("{", i + 1)
+            continue
         if isinstance(obj, dict):
             result = obj
-        i = stdout.find("{", i + 1)
+        # Resume scanning AFTER the decoded object so we never descend into its
+        # own nested objects (which would overwrite the real report with, e.g.,
+        # an empty `baseline_comparison: {}`).  The last complete TOP-LEVEL
+        # object wins.
+        i = stdout.find("{", end)
     return result
 
 

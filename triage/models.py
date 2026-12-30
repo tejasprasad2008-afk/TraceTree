@@ -7,6 +7,7 @@ testable with hand-built fixtures.
 """
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -127,8 +128,16 @@ class Candidate:
 
     @property
     def detonate_cmd(self) -> str:
-        """A ready-to-run detonation command for the engine."""
-        return f"twig analyze {self.detonate_target} --type {self.detonate_type}"
+        """A ready-to-run, shell-safe detonation command for the engine.
+
+        Built with ``shlex.join`` so an arbitrary-but-valid version string is
+        quoted. PEP 440 allows ``!`` (epoch, e.g. ``1!2.0``), which an
+        interactive Bash would otherwise treat as history expansion. Version
+        pinning (``detonate_target``) is unchanged -- only the quoting differs.
+        """
+        return shlex.join(
+            ["twig", "analyze", self.detonate_target, "--type", self.detonate_type]
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-serializable form, in the exact shape the engine consumes."""

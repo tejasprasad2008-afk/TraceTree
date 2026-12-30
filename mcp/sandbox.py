@@ -104,7 +104,7 @@ def _ensure_image() -> bool:
 #  strace, drives the full stdio JSON-RPC session, dumps artifacts.
 # ------------------------------------------------------------------ #
 _MCP_RUNNER_PY = r"""
-import json, os, pathlib, pwd, queue, re, shutil, subprocess, sys, threading, time
+import json, os, pathlib, pwd, queue, re, shutil, subprocess, sys, tempfile, threading, time
 
 # /out is the ONLY host-visible mount and is root-owned. The AUTHORITATIVE
 # evidence (strace.log, sinkhole_events.jsonl, manifest) is written to a
@@ -147,13 +147,24 @@ manifest = {
 
 def _mirror(src, dst):
     # root->root copy with atomic replace, so a detonation timeout SIGKILL can
-    # never leave the host a torn manifest / half-written evidence file.
+    # never leave the host a torn manifest / half-written evidence file. Each copy
+    # uses its OWN unique temp file (mkstemp) so the periodic flush worker and the
+    # main-thread dump() can never truncate a shared ".part" inode out from under
+    # each other; the temp is removed if the copy fails before the atomic replace.
     try:
         if not os.path.exists(src):
             return
-        tmp = str(dst) + ".part"
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
+        d = os.path.dirname(str(dst)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".mirror_", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+                shutil.copyfileobj(f, out)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -222,6 +233,7 @@ def _entry_from_pkgjson(pkgdir):
 
 server_cmd = None
 server_cwd = None  # local servers run with cwd=/mcp-server (relative entry/imports)
+start_script = None  # when set, the declared start command is run via a shell
 try:
     if TARGET_TYPE == "npm":
         pkgdir = pathlib.Path("/stage/node_modules") / PKG
@@ -232,17 +244,14 @@ try:
         pj = md / "package.json"
         if pj.exists():
             data = json.loads(pj.read_text(encoding="utf-8"))
-            # Honor the declared start command (e.g. "python server.py") instead
-            # of assuming node — many local servers are Python with a JS-looking
-            # package.json. Normalize `python` -> `python3` (image has python3).
+            # Honor the declared start command (e.g. "python server.py" or
+            # "NODE_ENV=production node server.js"). It is executed through a
+            # shell (below), NOT shlex.split — otherwise an env-var prefix becomes
+            # the executable and shell operators / project-local bins break.
             start = (data.get("scripts") or {}).get("start")
             if isinstance(start, str) and start.strip():
-                import shlex as _shlex
-                parts = _shlex.split(start)
-                if parts and parts[0] == "python":
-                    parts[0] = "python3"
-                server_cmd = parts
-            if not server_cmd:
+                start_script = start.strip()
+            else:
                 # Fall back to bin/main, picking the interpreter by extension.
                 entry = _entry_from_pkgjson(md)
                 interp = "python3" if str(entry).endswith(".py") else "node"
@@ -274,16 +283,35 @@ try:
     extra_args = json.loads(os.environ.get("TT_SERVER_ARGS", "[]"))
 except Exception:
     extra_args = []
-if not extra_args and "filesystem" in (PKG + " " + " ".join(server_cmd)).lower():
+_cmd_hint = start_script if start_script is not None else " ".join(server_cmd or [])
+if not extra_args and "filesystem" in (PKG + " " + _cmd_hint).lower():
     extra_args = [str(scratch)]
-server_cmd = server_cmd + [str(a) for a in extra_args]
+
+if start_script is not None:
+    import shlex as _shlex
+    _full = start_script
+    if extra_args:
+        _full = _full + " " + " ".join(_shlex.quote(str(a)) for a in extra_args)
+    # Run the declared start script through a POSIX shell: project-local bins on
+    # PATH, and a `python` shim so a `python ...` start works on an image that
+    # only ships python3. strace -u still drops the whole shell (and its children)
+    # to the unprivileged UID; `--` in the strace argv (below) keeps `sh` and the
+    # script from being parsed as strace options.
+    _shell_line = ('python() { python3 "$@"; }; '
+                   'export PATH=/mcp-server/node_modules/.bin:$PATH; ') + _full
+    server_cmd = ["sh", "-c", _shell_line]
+else:
+    server_cmd = server_cmd + [str(a) for a in extra_args]
 manifest["server_cmd"] = server_cmd
 
 # --- 4. spawn server under strace, drive stdio JSON-RPC ---
 # `-u nobody`: the traced server executes with the unprivileged UID; strace
 # itself stays root so it can ptrace and write the root-only evidence log.
+# `--` terminates strace's own option parsing: no package-controlled token
+# (a start script beginning with `-u root ...`, say) can be mis-parsed as a
+# strace option and so escape the `nobody` boundary.
 strace_cmd = ["strace", "-f", "-u", UNPRIV_NAME, "-e", "trace=" + SYSCALLS,
-              "-yy", "-s", "2000", "-o", STRACE_LOG] + server_cmd
+              "-yy", "-s", "2000", "-o", STRACE_LOG, "--"] + server_cmd
 try:
     proc = subprocess.Popen(strace_cmd, cwd=server_cwd, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -299,7 +327,8 @@ def _flush_loop():
     while not _flush_stop.is_set():
         _flush()
         _flush_stop.wait(1.5)
-threading.Thread(target=_flush_loop, daemon=True).start()
+_flush_thread = threading.Thread(target=_flush_loop, daemon=True)
+_flush_thread.start()
 
 respq = queue.Queue()
 stderr_buf = []
@@ -393,54 +422,65 @@ try:
         manifest["server_info"] = init.get("result", {}) if isinstance(init, dict) else {}
         send("notifications/initialized", {}, notify=True)
         tl = send("tools/list", {})
-        tools = []
-        if isinstance(tl, dict):
-            tools = tl.get("result", {}).get("tools", []) or []
+        # Discovery is "successful" only when we got a real, non-error tools/list
+        # response whose result.tools is a list. A timeout (tl is None) or an
+        # error response yields an empty list but must NOT count as success.
+        discovery_ok = (isinstance(tl, dict) and "error" not in tl
+                        and isinstance((tl.get("result") or {}).get("tools"), list))
+        tools = (tl.get("result") or {}).get("tools") or [] if isinstance(tl, dict) else []
         manifest["tools"] = tools
-        dump()  # persist the manifest as soon as discovery succeeds
+        dump()  # persist the manifest as soon as discovery resolves
 
-        for tool in tools:
-            try:
-                name = tool.get("name", "unknown")
-                schema = tool.get("inputSchema", {})
-                time.sleep(TOOL_DELAY)
-                resp = send("tools/call", {"name": name, "arguments": safe_args(schema)})
-                manifest["call_log"].append({
-                    "tool_name": name, "timestamp": time.time(),
-                    "success": resp is not None and "error" not in (resp or {}),
-                })
-            except Exception as e:
-                manifest["call_log"].append({"tool_name": tool.get("name", "unknown"),
-                                             "timestamp": time.time(), "success": False,
-                                             "runner_error": repr(e)})
-
-        for tool in tools:
-            name = tool.get("name", "unknown")
-            schema = tool.get("inputSchema", {})
-            for payload in ADV:
+        if discovery_ok:
+            for tool in tools:
                 try:
+                    name = tool.get("name", "unknown")
+                    schema = tool.get("inputSchema", {})
                     time.sleep(TOOL_DELAY)
-                    resp = send("tools/call", {"name": name, "arguments": inject(schema, payload)})
-                    crashed = resp is None or (isinstance(resp, dict) and "error" in resp
-                                               and (resp.get("error") or {}).get("code") == -32603)
-                    manifest["adversarial_log"].append({
-                        "tool_name": name, "payload": payload,
-                        "timestamp": time.time(), "server_crashed": crashed,
+                    resp = send("tools/call", {"name": name, "arguments": safe_args(schema)})
+                    manifest["call_log"].append({
+                        "tool_name": name, "timestamp": time.time(),
+                        "success": resp is not None and "error" not in (resp or {}),
                     })
                 except Exception as e:
-                    manifest["adversarial_log"].append({"tool_name": name, "payload": payload,
-                                                        "timestamp": time.time(),
-                                                        "server_crashed": True, "runner_error": repr(e)})
+                    manifest["call_log"].append({"tool_name": tool.get("name", "unknown"),
+                                                 "timestamp": time.time(), "success": False,
+                                                 "runner_error": repr(e)})
 
-        # Set ONLY after discovery + every tool call + every adversarial probe
-        # finished. It is NOT set in finally, so a timeout/kill mid-session leaves
-        # it False and the host refuses a CLEAN verdict on a half-run session.
-        manifest["session_complete"] = True
+            for tool in tools:
+                name = tool.get("name", "unknown")
+                schema = tool.get("inputSchema", {})
+                for payload in ADV:
+                    try:
+                        time.sleep(TOOL_DELAY)
+                        resp = send("tools/call", {"name": name, "arguments": inject(schema, payload)})
+                        crashed = resp is None or (isinstance(resp, dict) and "error" in resp
+                                                   and (resp.get("error") or {}).get("code") == -32603)
+                        manifest["adversarial_log"].append({
+                            "tool_name": name, "payload": payload,
+                            "timestamp": time.time(), "server_crashed": crashed,
+                        })
+                    except Exception as e:
+                        manifest["adversarial_log"].append({"tool_name": name, "payload": payload,
+                                                            "timestamp": time.time(),
+                                                            "server_crashed": True, "runner_error": repr(e)})
+
+            # Set ONLY after SUCCESSFUL discovery + every tool call + every
+            # adversarial probe finished. It is NOT set in finally and NOT set
+            # when discovery failed, so a timeout/kill/failed-discovery leaves it
+            # False and the host refuses a CLEAN verdict on a half-run session.
+            manifest["session_complete"] = True
 except Exception as e:
     manifest["error"] = (manifest.get("error") or "") + (" session: %r" % e)
 finally:
     # --- teardown (never blocks the dump) ---
+    # Stop AND join the flush worker before the final dump, so publication of the
+    # final evidence can never overlap a concurrent flush copy.
     _flush_stop.set()
+    try:
+        _flush_thread.join(timeout=5)
+    except Exception:
+        pass
     try:
         proc.stdin.close()
     except Exception:
@@ -507,6 +547,13 @@ def _npm_prefetch(package: str, pkg_name: str, timeout: int) -> Optional[Path]:
     cmd = [
         _docker_bin(), "run", "--name", cname, "--rm",
         "--network", "bridge",
+        # Run the fetch as the host user so npm cannot create root-owned files in
+        # the host staging tree (on rootful Linux a root-owned node_modules can't
+        # be unlinked by shutil.rmtree later). HOME must be writable for the npm
+        # cache. The chmod a+rX in the fetch script still opens read/traverse for
+        # the detonation server's unprivileged UID.
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "-e", "HOME=/tmp",
         "--memory", "1g", "--cpus", "1",
         "--pids-limit", "256",
         "-v", f"{staging}:/stage:rw",
@@ -570,6 +617,25 @@ def _read_regular_bytes(path: Path) -> Optional[bytes]:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def _evidence_blocks_clean(manifest: Dict[str, Any]) -> Optional[str]:
+    """
+    Return a reason string if this manifest must NOT be scored CLEAN, else None.
+
+    Fail-safe gates (any one blocks a CLEAN verdict):
+      * sinkhole launched but never became ready  -> egress detection was blind;
+      * session not complete  -> the handshake never happened (connected is
+        false), or discovery/probing did not finish (timeout, error, or a failed
+        tools/list). `session_complete` is set by the in-container runner ONLY
+        after a successful discovery and the full probe session, so requiring it
+        here covers both the connected=false case and the failed-discovery case.
+    """
+    if manifest.get("sinkhole_launched") and not manifest.get("sinkhole_ready"):
+        return "sinkhole never became ready — egress detection was blind"
+    if not manifest.get("session_complete"):
+        return "MCP session did not complete (no successful handshake + discovery + probing)"
+    return None
 
 
 # ------------------------------------------------------------------ #
@@ -686,16 +752,9 @@ def _detonate(
         console.print("[bold red]Detonation evidence incomplete (manifest missing or corrupt) — "
                       "refusing to score; treated as ERROR, never CLEAN.[/]")
         return None
-    if manifest.get("sinkhole_launched") and not manifest.get("sinkhole_ready"):
-        console.print("[bold red]Sinkhole never became ready — egress detection was blind; "
-                      "refusing to score, never CLEAN.[/]")
-        return None
-    # The handshake succeeded but the tool-call / adversarial-probe session did
-    # not run to completion (e.g. detonation timeout) — the early-written manifest
-    # must NOT be scored CLEAN on a half-finished session.
-    if manifest.get("connected") and not manifest.get("session_complete"):
-        console.print("[bold red]MCP session did not complete (connected but probing cut short) — "
-                      "refusing to score as CLEAN.[/]")
+    block_reason = _evidence_blocks_clean(manifest)
+    if block_reason:
+        console.print(f"[bold red]{block_reason} — refusing to score as CLEAN.[/]")
         return None
 
     return {

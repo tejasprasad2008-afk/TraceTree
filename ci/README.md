@@ -26,8 +26,18 @@ malicious dependency on a pull request. The engine does the hard part
 
 \* `--no-fail-on-error` downgrades engine errors to a warning.
 
-The engine exit code is authoritative. The JSON report (`twig mcp --output json`)
-only enriches the SARIF with risk score and threat detections.
+The engine exit code is authoritative **for a completed analysis**, and the gate
+requires evidence that the analysis completed: a JSON report containing
+`ml_verdict` or `risk_score`. Without it, an exit code of `0`/`1`/`2` is treated
+as `ERROR`, not as a verdict — because the engine also exits `1` on a
+missing-path / failed sandbox (no report) and `2` on a usage error (no report),
+and reading those as MALICIOUS / NEEDS_REVIEW would be wrong (the former would
+even bypass `--no-fail-on-error`). The report otherwise only enriches the SARIF
+with risk score and threat detections.
+
+> An exit-code-only integration (one that never produces the JSON report) will
+> therefore see every run as `ERROR`. Keep `--output json` so the report markers
+> are present.
 
 ## CLI
 

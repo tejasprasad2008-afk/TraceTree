@@ -144,12 +144,23 @@ def _from_package_lock(p: Path) -> List[Target]:
         ver = _clean_version((meta or {}).get("version")) if isinstance(meta, dict) else None
         if name:
             out.append(Target("npm", name, ver))
-    # lockfile v1: "dependencies" mapping with resolved ".version"
-    for name, meta in (data.get("dependencies") or {}).items():
-        ver = _clean_version((meta or {}).get("version")) if isinstance(meta, dict) else None
-        if name:
-            out.append(Target("npm", name, ver))
+    # lockfile v1: "dependencies" mapping with resolved ".version", nested
+    # recursively (outer -> its own "dependencies" -> inner, ...).
+    _walk_v1_deps(data.get("dependencies"), out)
     return _dedupe_targets(out)
+
+
+def _walk_v1_deps(deps: object, out: List[Target]) -> None:
+    if not isinstance(deps, dict):
+        return
+    for name, meta in deps.items():
+        if not name:
+            continue
+        if isinstance(meta, dict):
+            out.append(Target("npm", name, _clean_version(meta.get("version"))))
+            _walk_v1_deps(meta.get("dependencies"), out)
+        else:
+            out.append(Target("npm", name, None))
 
 
 def _from_requirements(p: Path) -> List[Target]:
