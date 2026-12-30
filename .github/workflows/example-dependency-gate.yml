@@ -156,7 +156,9 @@ jobs:
               for name, rng in after.items():
                   if name in before and before[name] == rng:
                       continue
-                  emit_npm(name, "", specs)  # range -> name-only
+                  # emit_npm emits an exact pin as name@version and a caret/range
+                  # as name-only, so an exact manifest pin reaches the gate.
+                  emit_npm(name, rng, specs)
 
           # package-lock.json (lockfile: diff by install PATH -> name@exact)
           if should_process("package-lock.json"):

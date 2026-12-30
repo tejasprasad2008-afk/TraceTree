@@ -104,20 +104,61 @@ def test_discovery_succeeded_only_for_real_response():
     assert _discovery_succeeded({"result": {"tools": None}}) is False
 
 
-def test_session_complete_only_set_inside_discovery_branch():
-    # Structural guard: moving `manifest["session_complete"] = True` OUT of the
-    # `if discovery_ok:` block (so it fires on timeout/error) must fail this test.
-    src = _MCP_RUNNER_PY
-    assert "discovery_ok = _discovery_succeeded(tl)" in src
-    lines = src.splitlines()
-    gi = next(i for i, l in enumerate(lines) if l.strip() == "if discovery_ok:")
-    if_indent = len(lines[gi]) - len(lines[gi].lstrip())
-    sc = [i for i, l in enumerate(lines) if 'manifest["session_complete"] = True' in l]
-    assert sc, "session_complete assignment missing"
-    for i in sc:
-        assert i > gi, "session_complete set before the discovery branch"
-        indent = len(lines[i]) - len(lines[i].lstrip())
-        assert indent > if_indent, "session_complete not nested inside `if discovery_ok:`"
+def _session_complete_for(tl):
+    """
+    Faithful harness of the runner's discovery -> session_complete step: uses the
+    REAL injected predicate and mirrors the exact gating (flag set only inside the
+    `if discovery_ok:` branch). test_session_complete_assignment_nested_under_discovery
+    (below) proves the real runner keeps this same structure via AST.
+    """
+    manifest = {"session_complete": False}
+    discovery_ok = _discovery_succeeded(tl)
+    if discovery_ok:
+        manifest["session_complete"] = True
+    return manifest["session_complete"]
+
+
+def test_session_complete_true_only_for_successful_discovery():
+    # Behavioral: assert the RESULTING session_complete value for each outcome.
+    assert _session_complete_for({"result": {"tools": [{"name": "x"}]}}) is True  # success
+    assert _session_complete_for({"result": {"tools": []}}) is True               # success, empty
+    assert _session_complete_for(None) is False                                   # timeout
+    assert _session_complete_for({"error": {"code": -32601}}) is False            # error
+
+
+def _is_session_complete_true_assign(node):
+    import ast
+    return (isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)
+            and isinstance(node.targets[0].value, ast.Name)
+            and node.targets[0].value.id == "manifest"
+            and isinstance(node.targets[0].slice, ast.Constant)
+            and node.targets[0].slice.value == "session_complete"
+            and isinstance(node.value, ast.Constant) and node.value.value is True)
+
+
+def test_session_complete_assignment_nested_under_discovery():
+    # Structural guard via AST (not indentation): every
+    # `manifest["session_complete"] = True` must live in the BODY of an
+    # `if discovery_ok:` block. Moving it out (so it fires on timeout/error)
+    # fails this test.
+    import ast
+    assert "discovery_ok = _discovery_succeeded(tl)" in _MCP_RUNNER_PY
+    tree = ast.parse(_MCP_RUNNER_PY)
+    assigns = [n for n in ast.walk(tree) if _is_session_complete_true_assign(n)]
+    assert assigns, "no `manifest['session_complete'] = True` assignment found"
+
+    discovery_ifs = [n for n in ast.walk(tree)
+                     if isinstance(n, ast.If) and isinstance(n.test, ast.Name)
+                     and n.test.id == "discovery_ok"]
+    assert discovery_ifs, "no `if discovery_ok:` block found"
+
+    def in_body(stmts, target):
+        return any(child is target for s in stmts for child in ast.walk(s))
+
+    for a in assigns:
+        assert any(in_body(f.body, a) for f in discovery_ifs), \
+            "session_complete=True is not nested in an `if discovery_ok:` body"
 
 
 def test_mirror_publishes_host_readable_artifact(tmp_path):
@@ -138,3 +179,15 @@ def test_start_script_runs_via_shell_with_python_shim():
     # project-local bins) with a python->python3 shim — NOT shlex-split into argv.
     assert 'server_cmd = ["sh", "-c", _shell_line]' in _MCP_RUNNER_PY
     assert 'python() { python3 "$@"; }' in _MCP_RUNNER_PY
+
+
+def test_flush_worker_drained_before_final_dump():
+    # Finding (round 6): a bare join(timeout=5) could return while the worker was
+    # still copying, letting a late flush overwrite the published evidence after
+    # dump(). Teardown must loop-join until not is_alive(), and fail closed if it
+    # will not drain.
+    src = _MCP_RUNNER_PY
+    assert "_flush_thread.join(timeout=5)" not in src, "bare timeout join still present"
+    assert "while _flush_thread.is_alive()" in src, "drain loop missing"
+    assert 'manifest["session_complete"] = False' in src, "fail-closed path missing"
+    assert "flush_worker_did_not_drain" in src

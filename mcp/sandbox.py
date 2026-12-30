@@ -495,14 +495,20 @@ try:
 except Exception as e:
     manifest["error"] = (manifest.get("error") or "") + (" session: %r" % e)
 finally:
-    # --- teardown (never blocks the dump) ---
-    # Stop AND join the flush worker before the final dump, so publication of the
-    # final evidence can never overlap a concurrent flush copy.
+    # --- teardown ---
+    # Stop the flush worker and wait until it has ACTUALLY EXITED before the final
+    # dump, so a slow in-flight copy cannot overwrite the published evidence after
+    # dump() returns. A plain join(timeout=5) could return while the worker is
+    # still copying; instead loop-join until not is_alive() (bounded). If it still
+    # will not drain, fail closed — mark the session incomplete so the host
+    # refuses to score a possibly-stale trace as CLEAN.
     _flush_stop.set()
-    try:
-        _flush_thread.join(timeout=5)
-    except Exception:
-        pass
+    _drain_deadline = time.time() + 30
+    while _flush_thread.is_alive() and time.time() < _drain_deadline:
+        _flush_thread.join(timeout=1.0)
+    if _flush_thread.is_alive():
+        manifest["session_complete"] = False
+        manifest["error"] = (manifest.get("error") or "") + " flush_worker_did_not_drain"
     try:
         proc.stdin.close()
     except Exception:
