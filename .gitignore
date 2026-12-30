@@ -111,3 +111,12 @@ ehthumbs.db
 Desktop.ini
 vulnerable-mcp-servers-lab/
 
+# --- Markdown (keep only essential public docs) ---
+*.md
+!README.md
+!CONTRIBUTING.md
+!SECURITY.md
+!ebpf/README.md
+!orchestrator/README.md
+!tests/e2e/malicious_sim/README.md
+

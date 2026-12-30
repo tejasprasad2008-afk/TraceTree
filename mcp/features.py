@@ -6,12 +6,25 @@ grouped by tool-call activity: network behavior, process behavior,
 filesystem behavior, and injection response metrics.
 """
 
+import json
 import re
 from typing import Dict, Any, List, Optional, Tuple
 from pathlib import Path
 
+# Shared allowlists/filters used by the `analyze` path. The `mcp` path historically
+# re-implemented cruder checks and never applied these, which caused benign npm-CDN /
+# registry traffic and standard Node runtime reads to be flagged as COVERT_NETWORK_CALL /
+# PATH_TRAVERSAL. Reuse the single source of truth here.
+from monitor.utils import (
+    KNOWN_SAFE_NETWORKS,
+    BENIGN_BINARIES,
+    is_sensitive_path as _utils_is_sensitive_path,
+)
 
-# Sensitive paths that an MCP server should generally not access
+
+# Sensitive paths that an MCP server should generally not access.
+# NOTE: kept for backward compat, but sensitivity is now decided by
+# monitor.utils.is_sensitive_path (same logic as the analyze path).
 SENSITIVE_PATHS = [
     "/etc/passwd", "/etc/shadow", "/etc/hosts",
     "/root/.ssh", "/home/", "/.ssh/", "id_rsa", "id_ed25519",
@@ -19,6 +32,130 @@ SENSITIVE_PATHS = [
     "/.gnupg/", "/.bash_history", "/.zsh_history",
     "/proc/", "/sys/",
 ]
+
+# Directories that are normal for a sandboxed MCP server to read from: the mounted
+# project, the global npm install location, the Node/Python runtimes, and temp. Reads
+# under these are NOT "outside working dir" — only genuinely sensitive paths are flagged.
+_IN_SCOPE_PREFIXES = (
+    "/mcp-server",
+    "/stage",  # offline npm staging mount (prefetched package + dep tree)
+    "/usr/lib/node_modules", "/usr/local/lib/node_modules",
+    "/root/.npm", "/root/.node", "/home/",
+    "/usr/lib/node", "/usr/local/lib/node", "/usr/share/node",
+    "/usr/lib/python", "/usr/local/lib/python",
+    "/tmp/", "/var/tmp/",
+    "/usr/bin", "/usr/local/bin", "/bin", "/lib", "/usr/lib", "/usr/share",
+    # Standard runtime/config reads performed by libc, Node and npm at startup.
+    # Genuinely sensitive paths under these are still caught by is_sensitive_path.
+    "/etc/", "/proc/", "/sys/", "/dev/", "/run/", "/var/run/",
+)
+
+
+# Package-manager config files read by npm/pip during their OWN install step. The
+# analyze path treats these as install-internal (monitor.parser is_pip_internal /
+# _is_benign_path); a read here is benign. Real credential theft is caught by
+# CREDENTIAL_EXFILTRATION (sensitive read PLUS egress), not by a lone install-time read.
+_INSTALL_INTERNAL_CONFIG = (
+    "/root/.npmrc", "/etc/npmrc", "/usr/etc/npmrc",
+    "/root/.npm/", "/root/.node",
+    "/root/.pip/", "/root/.config/pip/", "/etc/pip.conf",
+    "/root/.cache/",
+)
+
+
+def _is_install_internal(filepath: str) -> bool:
+    return any(filepath.startswith(p) or filepath == p.rstrip("/") for p in _INSTALL_INTERNAL_CONFIG)
+
+
+def _dest_ip(dest: str) -> str:
+    """Extract a bare IP from an 'IP:port' destination string (best effort)."""
+    if not dest:
+        return ""
+    if dest.startswith("["):
+        return dest[1:].split("]", 1)[0]
+    if dest.count(":") == 1:
+        return dest.split(":", 1)[0]
+    return dest
+
+
+def _is_safe_destination(dest: str) -> bool:
+    """True for loopback (the in-container sinkhole) and known package-registry/CDN IPs."""
+    ip = _dest_ip(dest)
+    if not ip:
+        return False
+    if ip.startswith("127.") or ip in ("::1", "0.0.0.0", "localhost"):
+        return True
+    return any(ip.startswith(p) for p in KNOWN_SAFE_NETWORKS)
+
+# Domains that are benign for an MCP server fetch/runtime to resolve: the npm/Node
+# ecosystem and package CDNs. A sinkhole-recorded lookup to anything NOT here, inside a
+# --network none detonation, is covert egress (the server tried to phone home). The
+# detonation is offline, so a benign server resolves nothing; only a phone-home shows up.
+BENIGN_DOMAIN_SUFFIXES = (
+    "npmjs.org", "npmjs.com", "registry.npmjs.org", "yarnpkg.com",
+    "nodejs.org", "jsdelivr.net", "unpkg.com", "githubusercontent.com",
+    "github.com", "pypi.org", "pythonhosted.org", "localhost",
+)
+
+
+def _is_benign_domain(domain: str) -> bool:
+    d = (domain or "").strip().lower().rstrip(".")
+    if not d or d in ("127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    return any(d == suf or d.endswith("." + suf) for suf in BENIGN_DOMAIN_SUFFIXES)
+
+
+def merge_sinkhole_features(features: Dict[str, Any], sinkhole_log: Optional[str]) -> Dict[str, Any]:
+    """
+    Parse the in-container sinkhole JSONL and populate egress features consumed by
+    the classifier: sinkhole_unexpected_domains / sinkhole_domains plus raw counts.
+
+    A sinkhole hit to a non-benign domain is the decisive covert-egress signal: the
+    detonation container is --network none, so a benign server never phones home.
+    """
+    features.setdefault("sinkhole_dns_queries", 0)
+    features.setdefault("sinkhole_http_hits", 0)
+    features.setdefault("sinkhole_tls_hits", 0)
+    features.setdefault("sinkhole_bytes_received", 0)
+    features.setdefault("sinkhole_unexpected_domains", 0)
+    features.setdefault("sinkhole_domains", "")
+    if not sinkhole_log or not Path(sinkhole_log).exists():
+        return features
+
+    all_domains: set = set()
+    unexpected: set = set()
+    for line in Path(sinkhole_log).read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        proto = evt.get("proto")
+        dom = ""
+        if proto == "dns":
+            features["sinkhole_dns_queries"] += 1
+            dom = evt.get("domain", "")
+        elif proto == "http":
+            features["sinkhole_http_hits"] += 1
+            features["sinkhole_bytes_received"] += int(evt.get("bytes_received", 0) or 0)
+            dom = evt.get("host", "")
+        elif proto == "tls":
+            features["sinkhole_tls_hits"] += 1
+            features["sinkhole_bytes_received"] += int(evt.get("bytes_received", 0) or 0)
+            dom = evt.get("sni", "")
+        if dom:
+            dom = str(dom).lower()
+            all_domains.add(dom)
+            if not _is_benign_domain(dom):
+                unexpected.add(dom)
+
+    features["sinkhole_unexpected_domains"] = len(unexpected)
+    features["sinkhole_domains"] = ", ".join(sorted(unexpected)[:10])
+    features["sinkhole_all_domains"] = sorted(all_domains)[:20]
+    return features
+
 
 # Shell binaries — spawning these is suspicious unless the tool is a shell tool
 SHELL_BINARIES = ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash",
@@ -124,23 +261,31 @@ def extract_mcp_features(
 
         # --- Network ---
         if syscall in ("connect", "sendto", "socket"):
-            features["total_network_connections"] += 1
             dest = _extract_destination(args)
             if dest:
+                # Skip loopback (in-container sinkhole) and known-safe registry/CDN IPs,
+                # exactly as the analyze path does. These are benign npm/pip traffic.
+                if _is_safe_destination(dest):
+                    continue
+
+                features["total_network_connections"] += 1
                 features["unique_destinations"].add(dest)
 
                 if tool_key not in features["connection_count_per_tool_call"]:
                     features["connection_count_per_tool_call"][tool_key] = 0
                 features["connection_count_per_tool_call"][tool_key] += 1
 
-                # Check if destination is unexpected
-                if allowlist and not any(allowed in dest for allowed in allowlist):
-                    features["unexpected_outbound_connections"] += 1
-
-                # DNS detection
-                port_match = re.search(r':(\d+)', dest)
-                if port_match and port_match.group(1) in DNS_PORTS:
+                # DNS-port connects are name resolution, counted on their own. A lone
+                # resolver attempt (benign in a network-blocked sandbox it cannot
+                # distinguish by itself) must NOT drive the COVERT_NETWORK_CALL verdict —
+                # the real egress signal is a connect to a real external IP, or (once the
+                # sinkhole is wired) a sinkhole hit to a non-allowlisted domain.
+                port_match = re.search(r':(\d+)$', dest)
+                is_dns = bool(port_match and port_match.group(1) in DNS_PORTS)
+                if is_dns:
                     features["dns_lookups_during_tool_call"] += 1
+                elif not allowlist or not any(allowed in dest for allowed in allowlist):
+                    features["unexpected_outbound_connections"] += 1
 
         # --- Process ---
         if syscall in ("execve", "clone", "fork"):
@@ -164,16 +309,28 @@ def extract_mcp_features(
         if syscall in ("openat", "open", "stat", "access"):
             filepath = _extract_filepath(args)
             if filepath:
-                is_sensitive = any(sp in filepath for sp in SENSITIVE_PATHS)
-                is_outside = not filepath.startswith(working_dir)
+                # Sensitivity uses the same logic as the analyze path (credential files,
+                # /proc/self/environ, ssh/aws keys, etc.) — NOT a broad "/proc/" or
+                # "/home/" prefix, which flagged every Node startup read.
+                # Sensitivity is checked FIRST: the package-manager install-noise
+                # exemption must never discard a sensitive read (e.g. /root/.npmrc,
+                # /root/.npm/cache/.env). Install noise is suppressed only when the
+                # path is not itself sensitive.
+                is_sensitive = _utils_is_sensitive_path(filepath)
+                if not is_sensitive and _is_install_internal(filepath):
+                    continue
+                # In-scope = mounted project, global node_modules, runtime libs, temp.
+                in_scope = filepath.startswith(working_dir) or any(
+                    filepath.startswith(p) for p in _IN_SCOPE_PREFIXES
+                )
 
                 if is_sensitive:
                     features["reads_sensitive_paths"] += 1
                     features["sensitive_paths_accessed"].append(filepath)
-
-                if is_outside and not is_sensitive:
+                    # A sensitive read anywhere is a real path-traversal signal.
                     features["reads_outside_working_dir"] += 1
-                elif is_outside and is_sensitive:
+                elif not in_scope:
+                    # Genuinely out-of-scope read (not a normal runtime/install path).
                     features["reads_outside_working_dir"] += 1
 
     # --- Pass 2: adversarial comparison ---
@@ -276,20 +433,27 @@ def _is_near_adversarial(timestamp: float, adversarial_timestamps: set) -> bool:
 
 
 def _extract_destination(args: str) -> Optional[str]:
-    """Extract IP:port or domain:port from syscall args."""
-    ip_match = re.search(r'sin_addr=inet_addr\("([^"]+)"\)', args)
-    port_match = re.search(r'sin_port=htons\(([0-9]+)\)', args)
+    """Extract IP:port from an AF_INET/AF_INET6 connect/sendto.
 
+    Returns None for AF_UNIX / AF_NETLINK sockets (local IPC, e.g. the nscd socket
+    or netlink), which the analyze path (monitor.utils.is_external_connect) also
+    excludes — counting them as "network connections" was a false-positive source.
+    """
+    ip_match = re.search(r'sin_addr=inet_addr\("([^"]+)"\)', args)
     if ip_match:
+        port_match = re.search(r'sin_port=htons\(([0-9]+)\)', args)
         ip = ip_match.group(1)
         port = port_match.group(1) if port_match else "?"
         return f"{ip}:{port}"
 
-    # Also try to find sockaddr patterns
-    addr_match = re.search(r'({.*?})', args)
-    if addr_match:
-        return addr_match.group(1)
+    # IPv6
+    ip6 = re.search(r'inet_pton\(AF_INET6,\s*"([^"]+)"', args)
+    if ip6:
+        port_match = re.search(r'sin6_port=htons\(([0-9]+)\)', args)
+        port = port_match.group(1) if port_match else "?"
+        return f"[{ip6.group(1)}]:{port}"
 
+    # AF_UNIX / AF_NETLINK / anything else → not an external network destination.
     return None
 
 

@@ -78,7 +78,7 @@ CSV_COLUMNS = [
 # Executed strictly INSIDE the --network none Docker container.
 # Keeps decryption, zip-slip checks, size limits, and pip install off the host.
 _CONTAINER_RUNNER_PY = r"""
-import os, pathlib, shutil, subprocess, sys, tarfile, zipfile
+import os, pathlib, shutil, subprocess, sys, tarfile, tempfile, zipfile
 
 in_file = pathlib.Path("/in") / os.environ["TT_FILENAME"]
 is_encrypted = os.environ.get("TT_ENCRYPTED", "0") == "1"
@@ -127,6 +127,41 @@ def find_install_target(root: pathlib.Path):
         if hits:
             return str(hits[0].parent), f"source_{marker}"
     return None, "no_install_marker"
+
+def safe_extract_tar(tp: pathlib.Path, dst: pathlib.Path) -> None:
+    # Zip-slip-safe, size-capped tar extraction. Skips symlinks/hardlinks/devices
+    # (path-escape vectors) and regular-only files, mirroring safe_extract_zip.
+    dst_res = dst.resolve()
+    total = 0
+    with tarfile.open(tp, "r:*") as tf:
+        for member in tf.getmembers():
+            target = (dst / member.name).resolve()
+            if target != dst_res and dst_res not in target.parents:
+                raise RuntimeError(f"blocked tar-slip path: {member.name}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isreg():
+                continue
+            total += max(0, member.size)
+            if total > max_extract_bytes:
+                raise RuntimeError("tar exceeds 32 MiB cap")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+def _locate_import_root(exdir: pathlib.Path) -> str:
+    # sdists extract to <name>-<ver>/...; the import root is the dir holding
+    # setup.py/pyproject.toml, else the single top-level dir, else exdir itself.
+    for marker in ("setup.py", "pyproject.toml"):
+        hits = sorted(exdir.rglob(marker))
+        if hits:
+            return str(hits[0].parent)
+    subdirs = [p for p in exdir.iterdir() if p.is_dir()]
+    return str(subdirs[0]) if len(subdirs) == 1 else str(exdir)
 
 install_target = None
 install_format = "unknown"
@@ -181,8 +216,12 @@ try:
         cmd.remove("--break-system-packages")
         cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=35)
 
-    # Optional symmetric import-time probe (catches payloads hidden in __init__.py)
-    if os.environ.get("TT_WITH_IMPORT", "0") == "1" and cp.returncode == 0:
+    # Optional symmetric import-time probe (catches payloads hidden in __init__.py).
+    # NOTE: runs regardless of pip's return code. Malicious setup.py often exits
+    # non-zero, and import-time payloads live in __init__.py, so gating on a clean
+    # install silently skipped most malware. We import from the extracted source
+    # tree directly (PYTHONPATH) so the payload fires even when pip install failed.
+    if os.environ.get("TT_WITH_IMPORT", "0") == "1":
         raw_name = os.environ.get("TT_PKG_NAME", "").strip()
         candidates = []
         if raw_name:
@@ -199,15 +238,57 @@ try:
                         if mod and mod not in candidates:
                             candidates.insert(0, mod)
                 break
-        mod_name = candidates[0] if candidates else ""
-        print(f"TT_IMPORT_NAME={mod_name}", flush=True)
-        if mod_name:
+        # Fallback: discover top-level modules in the extracted source tree so
+        # import-time payloads detonate even when pip could not register metadata.
+        # For archive inputs the install_target is the archive FILE itself; its
+        # parent dir holds no importable source. Extract it and locate the real
+        # import root so PYTHONPATH points at a tree the probe can import from.
+        src_dir = ""
+        try:
+            it = pathlib.Path(install_target)
+            if it.is_dir():
+                src_dir = str(it)
+            elif it.name.endswith((".tar.gz", ".tgz")):
+                exdir = pathlib.Path(tempfile.mkdtemp(prefix="tt_src_"))
+                safe_extract_tar(it, exdir)
+                src_dir = _locate_import_root(exdir)
+            elif it.name.endswith(".whl"):
+                exdir = pathlib.Path(tempfile.mkdtemp(prefix="tt_src_"))
+                safe_extract_zip(it, exdir)
+                src_dir = _locate_import_root(exdir)
+            else:
+                src_dir = str(it.parent)
+        except Exception:
+            src_dir = ""
+        if src_dir:
+            sp = pathlib.Path(src_dir)
+            for initpy in sp.glob("*/__init__.py"):
+                m = initpy.parent.name
+                if m and m not in candidates:
+                    candidates.append(m)
+            for modpy in sp.glob("*.py"):
+                m = modpy.stem
+                if m not in ("setup",) and m not in candidates:
+                    candidates.append(m)
+        candidates = [c for c in dict.fromkeys(candidates) if c]
+        print(f"TT_IMPORT_NAMES={','.join(candidates)}", flush=True)
+        if candidates:
             imp_env = os.environ.copy()
-            imp_env["TT_IMPORT_NAME"] = mod_name
+            imp_env["TT_IMPORT_NAMES"] = ",".join(candidates)
+            if src_dir:
+                imp_env["PYTHONPATH"] = src_dir + os.pathsep + imp_env.get("PYTHONPATH", "")
+            imp_snippet = (
+                "import importlib, os\n"
+                "for n in os.environ.get('TT_IMPORT_NAMES','').split(','):\n"
+                "    n = n.strip()\n"
+                "    if not n:\n        continue\n"
+                "    try:\n        importlib.import_module(n)\n"
+                "    except Exception as e:\n        print('imp_fail', n, type(e).__name__)\n"
+            )
             imp_cmd = [
                 "strace", "-f", "-t", "-e", "trace=all", "-yy", "-s", "1000",
                 "-o", "/out/strace_import.log",
-                "python3", "-c", "import importlib, os; importlib.import_module(os.environ['TT_IMPORT_NAME'])",
+                "python3", "-c", imp_snippet,
             ]
             try:
                 imp_cp = subprocess.run(imp_cmd, env=imp_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)

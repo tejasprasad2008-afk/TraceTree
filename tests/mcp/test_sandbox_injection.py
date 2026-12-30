@@ -1,56 +1,49 @@
-from mcp.sandbox import _build_npm_server_command, _build_local_server_command, _build_sandbox_script
+"""
+Injection-safety tests for the MCP sandbox.
+
+The old `_build_npm_server_command` / `_build_local_server_command` /
+`_build_sandbox_script` helpers were removed when the sandbox moved to the
+two-phase offline-detonation design, where the npm spec is shell-quoted via
+`_shq` and all server arguments are passed to `docker run` as argv list
+elements (never interpolated into a shell string). These tests exercise that
+current surface: shell-quoting of untrusted specs and package-name resolution.
+"""
 import shlex
 
-def test_package_injection():
-    malicious_input = "; touch /tmp/pwned"
-    command = _build_npm_server_command(malicious_input, "stdio", 3000)
-    print(f"Generated command: {command}")
+from mcp.sandbox import _shq, _npm_install_name
 
-    quoted = shlex.quote(malicious_input)
-    assert quoted in command
-    assert f"npm install -g {quoted}" in command
-    assert f"npx --yes {quoted}" in command
 
-def test_port_injection():
-    # Test that invalid port raises ValueError
-    try:
-        _build_npm_server_command("test-pkg", "http", "3000; touch /tmp/pwned")
-        assert False, "Should have raised ValueError"
-    except ValueError:
-        print("Caught expected ValueError for npm server command port injection")
+def test_shq_neutralizes_shell_metacharacters():
+    malicious = "; touch /tmp/pwned"
+    q = _shq(malicious)
+    # Quoted form round-trips to exactly one argv token — the metacharacters
+    # cannot break out of the argument into a second command.
+    assert shlex.split(q) == [malicious]
+    assert q == shlex.quote(malicious)
+    # It must actually be quoted, not passed through bare.
+    assert q != malicious
 
-    try:
-        _build_local_server_command("/tmp/path", "http", "3000; touch /tmp/pwned")
-        assert False, "Should have raised ValueError"
-    except ValueError:
-        print("Caught expected ValueError for local server command port injection")
 
-def test_none_port():
-    # Test that None port is handled safely (e.g. for stdio)
-    command = _build_npm_server_command("test-pkg", "stdio", None)
-    assert "--port 0" not in command # stdio shouldn't have port
+def test_shq_quotes_command_substitution_payloads():
+    for payload in ("$(touch /tmp/x)", "`id`", "a b; rm -rf /", "&& curl evil"):
+        q = _shq(payload)
+        assert shlex.split(q) == [payload]
 
-    command = _build_local_server_command("/tmp/path", "stdio", None)
-    assert "--port 0" in command # local command template includes it
 
-    script = _build_sandbox_script("some_command", False, "stdio", None)
-    assert "echo MCP_SERVER_PORT=0" not in script # stdio script doesn't echo port
+def test_npm_install_name_strips_version_keeps_scope():
+    assert _npm_install_name("demo@1.2.3") == "demo"
+    assert _npm_install_name("demo") == "demo"
+    assert _npm_install_name("@scope/pkg@1.2.3") == "@scope/pkg"
+    assert _npm_install_name("@scope/pkg") == "@scope/pkg"
+    assert (
+        _npm_install_name("@modelcontextprotocol/server-filesystem@0.6.2")
+        == "@modelcontextprotocol/server-filesystem"
+    )
+    assert _npm_install_name("  left-pad@^1.3.0  ") == "left-pad"
 
-    script = _build_sandbox_script("some_command", False, "http", None)
-    assert "echo MCP_SERVER_PORT=0" in script
-
-def test_transport_injection():
-    malicious_transport = "http\"; $(touch /tmp/pwned); echo \""
-    script = _build_sandbox_script("some_command", False, malicious_transport, 3000)
-
-    quoted = shlex.quote(malicious_transport)
-    assert f"echo MCP_TRANSPORT={quoted}" in script
-    # Verify no double quotes around it that would allow expansion
-    assert f"echo \"MCP_TRANSPORT={quoted}\"" not in script
 
 if __name__ == "__main__":
-    test_package_injection()
-    test_port_injection()
-    test_none_port()
-    test_transport_injection()
+    test_shq_neutralizes_shell_metacharacters()
+    test_shq_quotes_command_substitution_payloads()
+    test_npm_install_name_strips_version_keeps_scope()
     print("All tests passed!")
