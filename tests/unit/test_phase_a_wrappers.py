@@ -476,6 +476,17 @@ class TestStaticDisassemblyAnalyzer:
         assert finding.evidence == ["error: could not resolve a disassembly offset (no symbols, no YARA offset)"]
         assert fake_r2 == ["isj", "quit"]  # closed cleanly, nothing disassembled
 
+    def test_radare2_is_closed_when_a_command_raises(self, fake_r2, elf_file, monkeypatch):
+        def boom(self, command):
+            raise RuntimeError("r2 pipe broke")
+
+        monkeypatch.setattr(_FakeR2, "cmd", boom)
+
+        result = sda.disassemble_at(elf_file)
+
+        assert result["error"] == "r2 pipe broke"
+        assert fake_r2 == ["quit"]
+
     def test_file_over_size_limit_is_not_opened(self, fake_r2, elf_file, monkeypatch):
         size = os.path.getsize(elf_file)
         monkeypatch.setattr(sda, "MAX_DISASSEMBLY_BYTES", size)
