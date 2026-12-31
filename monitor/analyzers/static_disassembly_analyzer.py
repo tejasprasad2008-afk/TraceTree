@@ -100,13 +100,13 @@ def disassemble_at(file_path: str, offset: int | None = None, max_insns: int = 3
         )
         return result
 
+    r2 = None
     try:
         r2 = r2pipe.open(file_path, flags=["-2"])
 
         resolved = _resolve_offset(r2, offset, file_path)
         if resolved is None:
             result["error"] = "could not resolve a disassembly offset (no symbols, no YARA offset)"
-            r2.quit()
             return result
 
         result["offset_used"] = resolved
@@ -128,10 +128,11 @@ def disassemble_at(file_path: str, offset: int | None = None, max_insns: int = 3
                 ]
             except json.JSONDecodeError as e:
                 result["error"] = f"pdj parse error: {e}"
-
-        r2.quit()
     except Exception as e:
         result["error"] = str(e)
+    finally:
+        if r2 is not None:
+            r2.quit()
 
     return result
 
