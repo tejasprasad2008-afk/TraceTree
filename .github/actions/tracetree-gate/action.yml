@@ -1,0 +1,159 @@
+name: "TraceTree Dependency Gate"
+description: >-
+  Detonate dependencies in the TraceTree runtime sandbox and fail the build on a
+  MALICIOUS verdict (and, with strict mode, on NEEDS_REVIEW). Emits SARIF for the
+  GitHub Security tab.
+author: "TraceTree"
+
+# ---------------------------------------------------------------------------
+# REQUIREMENTS (read before using):
+#   * Docker must be available and running on the runner — the engine detonates
+#     each package inside a locked-down container. GitHub-hosted ubuntu-latest
+#     runners have Docker preinstalled; self-hosted runners must provide it.
+#   * The `twig` engine must be installed (this repo, or `pip install` of it) and
+#     its sandbox image built. By default the action runs the gate from the
+#     TraceTree checkout, so `uses:` this action from a job that has checked out
+#     TraceTree, or set `twig` to an installed console-script.
+# ---------------------------------------------------------------------------
+
+inputs:
+  targets:
+    description: "Space- or newline-separated target specs (e.g. 'npm:left-pad local:./srv')."
+    required: false
+    default: ""
+  list-file:
+    description: "Path to a file with one target spec per line."
+    required: false
+    default: ""
+  manifest:
+    description: "Dependency manifest to detonate (package.json, package-lock.json, requirements.txt)."
+    required: false
+    default: ""
+  strict:
+    description: "Fail the build on NEEDS_REVIEW as well as MALICIOUS."
+    required: false
+    default: "false"
+  allow-network:
+    description: >-
+      COMPATIBILITY ONLY / NO EFFECT. The detonation phase is ALWAYS
+      network-isolated (`--network none`) by design; the engine intentionally
+      ignores this flag for detonation. Kept so existing callers don't break.
+      It does NOT enable sandbox egress.
+    required: false
+    default: "false"
+  timeout:
+    description: "Per-target engine analysis timeout in seconds."
+    required: false
+    default: "120"
+  registry:
+    description: >-
+      npm registry URL. Sets NPM_CONFIG_REGISTRY on the host. NOTE: the engine's
+      fetch runs `npm install` inside a Docker container that does not currently
+      forward this env, so a custom registry is only honored once the engine
+      (mcp/sandbox.py `_npm_prefetch`) passes it into the container. Host-level
+      tooling honors it today; in-container fetch does not.
+    required: false
+    default: ""
+  sarif-path:
+    description: "Where to write the aggregated SARIF file."
+    required: false
+    default: "tracetree-gate.sarif"
+  fail-on-error:
+    description: "Fail the gate if the engine errors on a target."
+    required: false
+    default: "true"
+  python:
+    description: "Python interpreter used to run the gate."
+    required: false
+    default: "python3"
+  twig:
+    description: "How to invoke the engine (TRACETREE_TWIG). Default: the 'twig' console-script."
+    required: false
+    default: "twig"
+  working-directory:
+    description: "Directory to run the gate from (the TraceTree checkout). Defaults to the action's repo root."
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "'pass' or 'fail'."
+    value: ${{ steps.gate.outputs.verdict }}
+  passed:
+    description: "'true' or 'false'."
+    value: ${{ steps.gate.outputs.passed }}
+  sarif:
+    description: "Path to the aggregated SARIF file."
+    value: ${{ steps.gate.outputs.sarif }}
+  malicious:
+    description: "Count of MALICIOUS targets."
+    value: ${{ steps.gate.outputs.malicious }}
+  needs-review:
+    description: "Count of NEEDS_REVIEW targets."
+    value: ${{ steps.gate.outputs.needs_review }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Verify Docker is available
+      shell: bash
+      run: |
+        if ! docker info >/dev/null 2>&1; then
+          echo "::error::TraceTree gate needs a running Docker daemon on the runner."
+          exit 1
+        fi
+
+    - name: Run TraceTree dependency gate
+      id: gate
+      shell: bash
+      env:
+        DOCKER_HOST: ${{ env.DOCKER_HOST || 'unix:///var/run/docker.sock' }}
+        TRACETREE_TWIG: ${{ inputs.twig }}
+        NPM_CONFIG_REGISTRY: ${{ inputs.registry }}
+        # All ${{ inputs.* }} are passed through env (never interpolated into the
+        # shell source), so attacker-controlled values can never inject commands.
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_LIST_FILE: ${{ inputs.list-file }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_ALLOW_NETWORK: ${{ inputs.allow-network }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_SARIF_PATH: ${{ inputs.sarif-path }}
+        INPUT_PYTHON: ${{ inputs.python }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        set -f  # disable globbing while word-splitting target specs
+        workdir="$INPUT_WORKING_DIRECTORY"
+        if [ -z "$workdir" ]; then
+          # action lives at <repo>/.github/actions/tracetree-gate; repo root is 3 up.
+          workdir="$(cd "$INPUT_ACTION_PATH/../../.." && pwd)"
+        fi
+        cd "$workdir"
+        echo "tracetree-gate: working directory = $workdir"
+
+        args=()
+        # Word-split targets from an env var (no shell evaluation of the value),
+        # and allow only well-formed specs (scheme:name[@version]). Anything
+        # else — e.g. a crafted dependency name — is rejected, not executed.
+        spec_re='^(npm|pypi|pip|local):[A-Za-z0-9@._/+-]+$'
+        for spec in $INPUT_TARGETS; do
+          if [[ "$spec" =~ $spec_re ]]; then
+            args+=("$spec")
+          else
+            echo "::error::tracetree-gate: rejected unsafe target spec: $spec"
+            exit 1
+          fi
+        done
+        [ -n "$INPUT_LIST_FILE" ] && args+=(--list-file "$INPUT_LIST_FILE")
+        [ -n "$INPUT_MANIFEST" ] && args+=(--manifest "$INPUT_MANIFEST")
+        [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+        [ "$INPUT_ALLOW_NETWORK" = "true" ] && args+=(--allow-network)
+        [ "$INPUT_FAIL_ON_ERROR" != "true" ] && args+=(--no-fail-on-error)
+        args+=(--timeout "$INPUT_TIMEOUT")
+        args+=(--sarif "$INPUT_SARIF_PATH")
+
+        # Run the gate; its exit code (0 pass / 1 fail) is the step's result.
+        "$INPUT_PYTHON" -m ci.gate "${args[@]}"

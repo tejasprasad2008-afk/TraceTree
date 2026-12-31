@@ -31,17 +31,18 @@ dev = [
 ]
 
 [project.scripts]
-cascade-analyze = "cli:app"
-cascade-train = "cli:train_cli"
-cascade-watch = "cli:watch_app"
-cascade-check = "cli:check_cli"
-cascade-scan = "cli:scan_app"
-cascade-install-hook = "cli:install_hook_cli"
-cascade-uninstall-hook = "cli:uninstall_hook_cli"
-cascade-dashboard = "cli:dashboard_cli"
-cascade-cve-sync = "cli:cve_sync_cli"
-cascade-adaptive-npm = "npm_adaptive.cli:main"
-cascade-audit = "cli:audit_cli"
+twig = "cli:app"
+cascade-analyze = "cli:deprecated_cascade_cli"
+cascade-train = "cli:deprecated_cascade_cli"
+cascade-watch = "cli:deprecated_cascade_cli"
+cascade-check = "cli:deprecated_cascade_cli"
+cascade-scan = "cli:deprecated_cascade_cli"
+cascade-install-hook = "cli:deprecated_cascade_cli"
+cascade-uninstall-hook = "cli:deprecated_cascade_cli"
+cascade-dashboard = "cli:deprecated_cascade_cli"
+cascade-cve-sync = "cli:deprecated_cascade_cli"
+cascade-adaptive-npm = "cli:deprecated_cascade_cli"
+cascade-audit = "cli:deprecated_cascade_cli"
 
 [tool.setuptools]
 packages = ["api", "sandbox", "monitor", "graph", "ml", "mcp", "mascot", "watcher", "hooks", "npm_adaptive"]

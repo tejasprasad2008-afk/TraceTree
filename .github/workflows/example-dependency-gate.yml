@@ -1,0 +1,201 @@
+# Example consumer workflow for the TraceTree dependency gate.
+#
+# On a pull request it:
+#   1. figures out which dependencies were ADDED/CHANGED in this PR (kept
+#      deliberately simple — a git diff of the lockfile/manifest), so only new
+#      risk is detonated rather than the whole dependency tree every time;
+#   2. runs the TraceTree gate on those packages (MALICIOUS => build fails,
+#      NEEDS_REVIEW => warns unless `strict`);
+#   3. uploads the aggregated SARIF to GitHub code scanning.
+#
+# REQUIREMENTS: Docker must be running on the runner (ubuntu-latest has it), and
+# the TraceTree engine (`twig`) + its sandbox image must be available. This
+# example checks out TraceTree and installs it in a venv to stay self-contained.
+
+name: Dependency Gate (TraceTree)
+
+on:
+  pull_request:
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "requirements.txt"
+
+permissions:
+  contents: read
+  security-events: write # required to upload SARIF to code scanning
+
+jobs:
+  tracetree-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need history to diff against the base branch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Install the TraceTree engine. In your own repo, replace this with a
+      # checkout of TraceTree + build of its sandbox image, or `pip install tracetree`.
+      - name: Install TraceTree engine
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          # Build the detonation sandbox image the engine runs packages in.
+          docker build -t cascade-sandbox:latest ./sandbox
+
+      # --- Detect added/changed dependencies -------------------------------
+      # Parses the base and head revisions of each watched manifest as JSON (or
+      # as requirements text) and diffs the dependency sets, so compact
+      # one-line JSON and lockfiles are handled correctly — not line regexes.
+      # Emits validated specs like "npm:left-pad@2.0.0" / "pypi:requests".
+      - name: Detect changed dependencies
+        id: deps
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, subprocess, sys
+
+          base = os.environ["BASE_SHA"]
+          NAME_RE = re.compile(r"^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$")
+          # Only EXACT versions are emitted as name@version; the action validator
+          # rejects range operators (^ ~ >= etc.) and splits space-ranges.
+          EXACT_RE = re.compile(r"^[0-9]+(\.[0-9]+){0,2}([-+][0-9A-Za-z.-]+)?$")
+
+          def show(ref, path):
+              try:
+                  return subprocess.run(["git", "show", f"{ref}:{path}"],
+                                        capture_output=True, text=True, check=True).stdout
+              except subprocess.CalledProcessError:
+                  return None  # file absent at that ref
+
+          def _json(text):
+              try:
+                  return json.loads(text) if text else {}
+              except json.JSONDecodeError:
+                  return {}
+
+          # package.json -> {name: declared range}
+          def pkgjson_deps(text):
+              d, out = _json(text), {}
+              for k in ("dependencies", "devDependencies", "optionalDependencies"):
+                  for n, v in (d.get(k) or {}).items():
+                      out[n] = v if isinstance(v, str) else ""
+              return out
+
+          # lockfile -> {install_path: (name, resolved_version)}  (keyed by PATH so
+          # two install paths of the same name do not collapse)
+          def lock_deps(text):
+              d, out = _json(text), {}
+              for key, meta in (d.get("packages") or {}).items():       # v2/v3
+                  if key.startswith("node_modules/"):
+                      name = key.rsplit("node_modules/", 1)[1]
+                      ver = (meta or {}).get("version", "") if isinstance(meta, dict) else ""
+                      out[key] = (name, ver)
+              def walk(deps, prefix):                                   # v1 (nested)
+                  if not isinstance(deps, dict):
+                      return
+                  for n, meta in deps.items():
+                      p = prefix + "node_modules/" + n
+                      if isinstance(meta, dict):
+                          out[p] = (n, meta.get("version", ""))
+                          walk(meta.get("dependencies"), p + "/")
+                      else:
+                          out[p] = (n, "")
+              walk(d.get("dependencies"), "")
+              return out
+
+          # requirements.txt -> {name: constraint}  (constraint kept so a version
+          # bump is seen as a change even though PyPI targets stay name-only)
+          def req_deps(text):
+              out = {}
+              for raw in (text or "").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line or line.startswith("-"):
+                      continue
+                  m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$", line)
+                  if m:
+                      out[m.group(1)] = m.group(2).strip()
+              return out
+
+          def emit_npm(name, ver, specs):
+              if not NAME_RE.match(name):
+                  print(f"::warning::skipped malformed npm name: {name!r}", file=sys.stderr)
+                  return
+              if ver and EXACT_RE.match(ver):
+                  specs.append(f"npm:{name}@{ver}")   # exact, validator-safe
+              else:
+                  specs.append(f"npm:{name}")         # range/unknown -> name-only
+
+          def emit_pypi(name, specs):
+              if NAME_RE.match(name):
+                  specs.append(f"pypi:{name}")        # unsupported on mcp path -> ERROR
+
+          changed = subprocess.run(["git", "diff", "--name-only", base, "--"],
+                                   capture_output=True, text=True).stdout.split()
+
+          def read_head(path):
+              return show("HEAD", path) or (open(path).read() if os.path.exists(path) else None)
+
+          specs, touched = [], []
+
+          def should_process(path):
+              if path in changed:
+                  touched.append(path)
+                  return True
+              return os.path.exists(path)
+
+          # package.json (manifests: diff by name; versions are ranges -> name-only)
+          if should_process("package.json"):
+              before, after = pkgjson_deps(show(base, "package.json")), pkgjson_deps(read_head("package.json"))
+              for name, rng in after.items():
+                  if name in before and before[name] == rng:
+                      continue
+                  # emit_npm emits an exact pin as name@version and a caret/range
+                  # as name-only, so an exact manifest pin reaches the gate.
+                  emit_npm(name, rng, specs)
+
+          # package-lock.json (lockfile: diff by install PATH -> name@exact)
+          if should_process("package-lock.json"):
+              before, after = lock_deps(show(base, "package-lock.json")), lock_deps(read_head("package-lock.json"))
+              for path, (name, ver) in after.items():
+                  if path in before and before[path] == (name, ver):
+                      continue
+                  emit_npm(name, ver, specs)
+
+          # requirements.txt (diff by name+constraint; emit name-only pypi)
+          if should_process("requirements.txt"):
+              before, after = req_deps(show(base, "requirements.txt")), req_deps(read_head("requirements.txt"))
+              for name, con in after.items():
+                  if name in before and before[name] == con:
+                      continue
+                  emit_pypi(name, specs)
+
+          specs = sorted(set(specs))
+          if touched and not specs:
+              print(f"::warning::manifest(s) changed ({', '.join(touched)}) but no new/changed "
+                    f"dependencies were detected; nothing detonated.", file=sys.stderr)
+          print("Changed dependency specs:", specs or "<none>", file=sys.stderr)
+          print("specs=" + " ".join(specs))
+          PY
+
+      - name: Run TraceTree dependency gate
+        id: gate
+        if: steps.deps.outputs.specs != ''
+        uses: ./.github/actions/tracetree-gate
+        with:
+          targets: ${{ steps.deps.outputs.specs }}
+          strict: "false" # set "true" to block NEEDS_REVIEW too
+          sarif-path: "tracetree-gate.sarif"
+
+      - name: Upload SARIF to code scanning
+        if: always() && steps.gate.outputs.sarif != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.gate.outputs.sarif }}
+          category: tracetree-dependency-gate

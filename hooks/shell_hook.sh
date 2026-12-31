@@ -18,8 +18,8 @@ _tracetree_init_hook() {
         return
     fi
 
-    # Check that cascade is available
-    if ! command -v cascade-watch &>/dev/null; then
+    # Check that twig is available
+    if ! command -v twig &>/dev/null; then
         return
     fi
 
@@ -74,11 +74,11 @@ _tracetree_init_hook() {
                 echo "   (background session guardian started)"
                 echo ""
 
-                # Start cascade-watch in background, detached
+                # Start twig watch in background, detached
                 # Sanitize repo name before interpolating into log path (prevents injection via malicious URL)
                 local _tt_safe_name
                 _tt_safe_name=$(basename "$_tt_dir" | tr -dc 'a-zA-Z0-9._-')
-                nohup cascade-watch "$_tt_abs_dir" </dev/null >"/tmp/tracetree_${_tt_safe_name}.log" 2>&1 &
+                nohup twig watch "$_tt_abs_dir" </dev/null >"/tmp/tracetree_${_tt_safe_name}.log" 2>&1 &
             fi
 
             return $_tt_status
